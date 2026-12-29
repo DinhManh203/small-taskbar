@@ -1,4 +1,4 @@
-# TaskbarUI (v0.2.0 — Hoàn chỉnh Mốc 1 → 6)
+# TaskbarUI (v0.2.0)
 
 Taskbar tùy biến cho Windows 11 xây dựng theo đúng hướng công nghệ của **Pilune**: thuần Rust, vẽ bằng **Direct2D + DirectWrite** (trên thiết bị D3D11 WARP giới hạn bộ nhớ đệm 1 MiB), hiệu ứng kính mờ và lò xo trên **`Windows.UI.Composition`**.
 

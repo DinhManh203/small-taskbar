@@ -70,7 +70,7 @@ pub struct Config {
     pub follow_wallpaper_accent: bool,
     /// Phím tắt toàn cục `Win+1..9`.
     pub enable_hotkeys: bool,
-    /// Nút Start và phím Windows mở Start Menu riêng của TaskbarUI (bo góc 4 px, không viền, Translucent).
+    /// Nút Start và phím Windows mở Start Menu riêng của SmallTaskbar (bo góc 4 px, không viền, Translucent).
     pub custom_start_menu: bool,
     /// Lưới Start hiện mọi ứng dụng trên máy; tắt thì chỉ hiện ứng dụng có sẵn của Windows. Tìm kiếm luôn thấy mọi ứng dụng.
     pub start_all_apps: bool,
@@ -199,7 +199,7 @@ impl Config {
 
     pub fn to_toml(&self) -> String {
         format!(
-            "# Cấu hình TaskbarUI — chỉnh sửa xong bấm chuột phải vào thanh -> Tải lại cấu hình.\n\
+            "# Cấu hình SmallTaskbar — chỉnh sửa xong bấm chuột phải vào thanh -> Tải lại cấu hình.\n\
              [bar]\n\
              edge = \"{}\"\n\
              full_width = {}\n\

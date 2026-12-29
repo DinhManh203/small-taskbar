@@ -260,7 +260,7 @@ impl PopupMenu {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 MENU_CLASS,
-                w!("TaskbarUI Menu"),
+                w!("SmallTaskbar Menu"),
                 WS_POPUP,
                 0,
                 0,
@@ -669,7 +669,7 @@ impl Tooltip {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 TIP_CLASS,
-                w!("TaskbarUI Tip"),
+                w!("SmallTaskbar Tip"),
                 WS_POPUP,
                 0,
                 0,

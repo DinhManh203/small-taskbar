@@ -167,7 +167,7 @@ impl StartWindow {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 START_CLASS,
-                w!("TaskbarUI Start"),
+                w!("SmallTaskbar Start"),
                 WS_POPUP,
                 0,
                 0,

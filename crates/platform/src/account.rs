@@ -54,7 +54,7 @@ fn full_name(login: &str) -> Option<String> {
     }
 }
 
-fn user_sid() -> Option<String> {
+pub(crate) fn user_sid() -> Option<String> {
     // SAFETY: Token chỉ mở để đọc; bộ đệm `u64` đủ thẳng hàng cho `TOKEN_USER` và đủ lớn cho mọi SID.
     unsafe {
         let mut token = HANDLE::default();

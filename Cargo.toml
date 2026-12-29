@@ -9,7 +9,7 @@ members = [
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 publish = false
 
@@ -66,10 +66,12 @@ windows = { version = "0.101.0", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_Search",
     "Win32_System_SystemInformation",
+    "Win32_System_TaskScheduler",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",

@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, ENDSESSION_CLOSEAPP, WM_ENDSESSION, WM_ERASEBKGND,
     WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -170,6 +170,8 @@ pub enum BarEvent {
     MenuPick(MenuAction),
     RehideTaskbar,
     Closing,
+    /// Windows đang tắt máy, khởi động lại hoặc đăng xuất.
+    SessionEnding,
 }
 
 /// Nút ứng dụng đang được nhấn giữ; `moved` khi đã kéo đủ xa để thành thao tác sắp xếp.
@@ -342,7 +344,7 @@ impl BarWindow {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 CLASS_NAME,
-                w!("TaskbarUI"),
+                w!("SmallTaskbar"),
                 WS_POPUP,
                 x,
                 y,
@@ -1936,7 +1938,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         // Tắt máy, đăng xuất: Windows sẽ dừng tiến trình ngay sau đây mà không đóng cửa sổ.
         WM_ENDSESSION if wparam.0 != 0 => {
-            state.dispatch(BarEvent::Closing);
+            // Trình cài đặt cũng dùng tin này để đóng ứng dụng, lúc đó phiên làm việc vẫn tiếp tục.
+            let app_only = lparam.0 as u32 & ENDSESSION_CLOSEAPP != 0;
+            state.dispatch(if app_only { BarEvent::Closing } else { BarEvent::SessionEnding });
             LRESULT(0)
         }
         WM_CLOSE => {

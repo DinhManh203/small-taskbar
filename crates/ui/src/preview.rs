@@ -131,7 +131,7 @@ impl PreviewWindow {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 CLASS,
-                w!("TaskbarUI Preview"),
+                w!("SmallTaskbar Preview"),
                 WS_POPUP,
                 0,
                 0,

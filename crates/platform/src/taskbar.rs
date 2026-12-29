@@ -1,33 +1,37 @@
 //! Ẩn taskbar Windows an toàn kèm bản lưu `guard.state`, lệnh `--restore`, tiến trình canh chừng
-//! (`--guard <pid>`) và hook `EVENT_OBJECT_SHOW` để chặn Explorer tự hiện lại taskbar khi mở Start.
+//! (`--guard <pid>`) và một luồng riêng theo dõi Explorer để ẩn ngay taskbar mỗi khi nó tự hiện lại.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
+    CreateEventW, EVENT_MODIFY_STATE, GetExitCodeProcess, GetThreadId, INFINITE, OpenEventW, OpenProcess,
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
+    QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Shell::{
-    ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOLDERID_LocalAppData, KF_FLAG_DEFAULT,
+    ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOLDERID_LocalAppData, KF_FLAG_DEFAULT,
     SHAppBarMessage, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, SetForegroundWindow,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, OBJID_WINDOW, PostMessageW, SPI_SETWORKAREA,
-    SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    DispatchMessageW, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EnumWindows,
+    FindWindowW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_WINDOW, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, QS_ALLINPUT, SPI_SETWORKAREA, SetForegroundWindow, SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
 };
@@ -46,8 +50,17 @@ const OPEN_WAIT: Duration = Duration::from_millis(1500);
 const MENU_MIN_H: i32 = 90;
 const REHIDE_COOLDOWN: Duration = Duration::from_millis(32);
 
+/// Thanh chết đột ngột thì được mở lại, nhưng không quá số lần này trong `RETRY_WINDOW`.
+const MAX_RETRIES: u32 = 3;
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
+/// Explorer có thể đang khởi động lại đúng lúc cần trả taskbar.
+const EXPLORER_WAIT: Duration = Duration::from_secs(3);
+/// Tin nhắn nhờ luồng theo dõi xem lại các taskbar.
+const THREAD_LOOK: u32 = WM_APP;
+
 thread_local! {
-    static NOTIFY_HWND: Cell<isize> = const { Cell::new(0) };
+    /// Các taskbar vừa hiện mà luồng theo dõi cần ẩn.
+    static SHOWN: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -241,17 +254,24 @@ fn current_areas() -> Vec<ScreenArea> {
     out
 }
 
-fn get_autohide() -> bool {
-    let mut d = APPBARDATA {
-        cbSize: size_of::<APPBARDATA>() as u32,
-        ..Default::default()
+/// `None` khi Explorer không trả lời. `ABM_GETSTATE` lúc đó cũng cho 0, giống hệt "không tự ẩn", nên phải hỏi
+/// thêm một câu mà trả lời được thì luôn khác 0.
+fn get_autohide() -> Option<bool> {
+    let ask = |msg| {
+        let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+        // SAFETY: `d.cbSize` hợp lệ.
+        unsafe { SHAppBarMessage(msg, &mut d) }
     };
-    // SAFETY: `d.cbSize` hợp lệ.
-    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut d) & ABS_AUTOHIDE as usize != 0 }
+    let answers = || ask(ABM_GETTASKBARPOS) != 0;
+    let state = answers().then(|| ask(ABM_GETSTATE))?;
+    answers().then_some(state & ABS_AUTOHIDE as usize != 0)
 }
 
 fn set_autohide(on: bool) {
-    let Some(primary) = find_taskbars().into_iter().next() else {
+    if get_autohide() == Some(on) {
+        return;
+    }
+    let Some(primary) = explorer_tray() else {
         return;
     };
     let mut d = APPBARDATA {
@@ -266,21 +286,66 @@ fn set_autohide(on: bool) {
     }
 }
 
-/// Khôi phục hoàn toàn taskbar Windows từ `guard.state` (an toàn khi gọi lúc không ẩn).
-pub fn restore_now() {
-    if let Ok(ev) =
-        // SAFETY: Báo hiệu dừng tiến trình canh chừng nếu đang chạy.
-        unsafe { OpenEventW(EVENT_MODIFY_STATE, false, STOP_EVENT_NAME) }
-    {
-        // SAFETY: Event handle hợp lệ vừa mở.
-        unsafe {
+/// Báo luồng theo dõi và tiến trình canh chừng dừng lại, dù chúng thuộc thanh nào.
+fn signal_stop() {
+    // SAFETY: Event mở được thì báo hiệu rồi đóng ngay.
+    unsafe {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, STOP_EVENT_NAME) {
             let _ = SetEvent(ev);
             let _ = CloseHandle(ev);
         }
     }
+}
 
+/// Chờ `ready` trong tối đa `limit`.
+fn wait_until(limit: Duration, ready: impl Fn() -> bool) -> bool {
+    let end = Instant::now() + limit;
+    while !ready() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Lúc đăng nhập hoặc khi được mở lại sau sự cố, thanh có thể lên trước Explorer. Chưa có taskbar thì chưa biết
+/// người dùng có bật tự ẩn hay không, nên phải chờ rồi mới lưu. Explorer tạo taskbar trước desktop một lúc; trong
+/// lúc đó ẩn luôn để nó không kịp hiện ra.
+pub fn wait_for_explorer() {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        // Hỏi theo tên lớp trước cho nhẹ: lúc đăng nhập máy đang bận nhất, đừng duyệt mọi cửa sổ khi chưa có gì.
+        // SAFETY: Tên lớp là chuỗi tĩnh kết thúc bằng 0.
+        let any = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.is_ok();
+        let bars = if any { find_taskbars() } else { Vec::new() };
+        // SAFETY: Chỉ đọc cửa sổ desktop của phiên này.
+        let desktop = !unsafe { GetShellWindow() }.is_invalid();
+        if (desktop && !bars.is_empty()) || Instant::now() >= end {
+            return;
+        }
+        bars.into_iter().for_each(hide_verified);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// Đối số cho thanh biết nó được mở lúc đăng nhập, nên việc chưa gấp thì để sau.
+pub const EARLY_ARG: &str = "--early";
+
+/// `--logon`: tác vụ đăng nhập mở thanh rồi xong việc ngay, để thanh không phải là phần đang chạy của tác vụ.
+pub fn open_at_logon() -> bool {
+    spawn_self(&[EARLY_ARG])
+}
+
+/// Khôi phục hoàn toàn taskbar Windows từ `guard.state` (an toàn khi gọi lúc không ẩn).
+pub fn restore_now() {
+    signal_stop();
     let path = state_path();
     let saved = path.as_deref().filter(|p| p.exists()).map(load_state);
+    if saved.is_some() && !wait_until(EXPLORER_WAIT, || explorer_tray().is_some()) {
+        // Không có Explorer để trả; giữ bản lưu cho lần chạy sau.
+        return;
+    }
 
     for hwnd in find_taskbars() {
         // SAFETY: Hiện lại taskbar Windows mà không cướp focus.
@@ -292,7 +357,11 @@ pub fn restore_now() {
     // Tắt tự ẩn khi taskbar chưa trượt ra xong có thể khiến Explorer để nó trống trơn.
     std::thread::sleep(SHOW_SETTLE);
     if let Some(st) = saved {
-        set_autohide(st.autohide);
+        // Explorer đang bận có thể bỏ qua lần đặt đầu.
+        let done = wait_until(EXPLORER_WAIT, || {
+            set_autohide(st.autohide);
+            get_autohide() == Some(st.autohide)
+        });
         let now = current_areas();
         let fits = |a: &ScreenArea| now.iter().any(|n| n.screen == a.screen);
         for mut area in st.areas.into_iter().filter(fits).map(|a| a.work) {
@@ -305,6 +374,10 @@ pub fn restore_now() {
                     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                 );
             }
+        }
+        if !done {
+            // Giữ bản lưu để `--restore` hay lần chạy sau trả nốt.
+            return;
         }
     }
 
@@ -330,25 +403,60 @@ pub fn restore_command(bar_class: PCWSTR) {
     restore_now();
 }
 
-/// Chạy ở chế độ tiến trình canh chừng (`--guard <parent_pid>`).
-pub fn run_guard(parent_pid: u32) -> i32 {
-    // SAFETY: Mở sự kiện dừng và handle tiến trình cha để chờ đồng thời.
-    unsafe {
-        let Ok(stop_ev) = CreateEventW(None, true, false, STOP_EVENT_NAME) else {
+fn spawn_self(args: &[&str]) -> bool {
+    let run = |exe: PathBuf| {
+        let quiet = Stdio::null;
+        Command::new(exe).args(args).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn()
+    };
+    std::env::current_exe().and_then(run).is_ok()
+}
+
+/// `--guard <pid> <n>`: mở tiến trình canh thật rồi thoát ngay. Tiến trình canh nhờ vậy không còn là con của
+/// thanh, và không chết theo khi người dùng chọn "End process tree".
+pub fn run_guard(bar_pid: u32, retries: u32) -> i32 {
+    i32::from(!spawn_self(&["--watch", &bar_pid.to_string(), &retries.to_string()]))
+}
+
+/// Mã thoát mà Task Manager đặt khi người dùng chọn "End task".
+const ENDED_BY_USER: u32 = 1;
+
+/// Số lần mở lại sau khi thanh chết đột ngột. `None` là nên trả taskbar gốc: người dùng tự tắt thanh, hoặc nó đã
+/// chết quá nhiều lần.
+fn next_retry(exit_code: u32, retries: u32, lived: Duration) -> Option<u32> {
+    if exit_code == ENDED_BY_USER {
+        return None;
+    }
+    let recent = if lived >= RETRY_WINDOW { 0 } else { retries };
+    (recent < MAX_RETRIES).then_some(recent + 1)
+}
+
+/// `--watch <pid> <n>`: thanh thoát bình thường thì thôi, gặp lỗi mà chết thì mở lại nó. Taskbar gốc vẫn ẩn trong
+/// lúc đó và chỉ hiện lại khi không mở lại được.
+pub fn watch_bar(bar_pid: u32, retries: u32) -> i32 {
+    let began = Instant::now();
+    // SAFETY: Mở sự kiện dừng và handle của thanh để chờ đồng thời, đóng cả hai khi xong.
+    let (stopped, exit_code) = unsafe {
+        let Ok(stop) = CreateEventW(None, true, false, STOP_EVENT_NAME) else {
             return 1;
         };
-        let Ok(parent) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) else {
-            let _ = CloseHandle(stop_ev);
-            restore_now();
-            return 0;
-        };
-        let handles = [stop_ev, parent];
-        let wait = WaitForMultipleObjects(&handles, false, INFINITE);
-        let _ = CloseHandle(parent);
-        let _ = CloseHandle(stop_ev);
-        if wait != WAIT_OBJECT_0 {
-            restore_now();
+        // Không mở được là thanh đã chết trước khi kịp canh: coi như người dùng tắt, trả taskbar cho chắc.
+        let mut code = ENDED_BY_USER;
+        if let Ok(bar) = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, bar_pid) {
+            let _ = WaitForMultipleObjects(&[stop, bar], false, INFINITE);
+            let _ = GetExitCodeProcess(bar, &mut code);
+            let _ = CloseHandle(bar);
         }
+        let stopped = WaitForSingleObject(stop, 0) == WAIT_OBJECT_0;
+        let _ = CloseHandle(stop);
+        (stopped, code)
+    };
+    // Thanh đã trả taskbar thì cũng đã xoá bản lưu.
+    if stopped || !state_path().is_some_and(|p| p.exists()) {
+        return 0;
+    }
+    let reopened = next_retry(exit_code, retries, began.elapsed()).is_some_and(|n| spawn_self(&["--retry", &n.to_string()]));
+    if !reopened {
+        restore_now();
     }
     0
 }
@@ -362,23 +470,167 @@ unsafe extern "system" fn on_explorer_shown(
     _: u32,
     _: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 || id_child != 0 {
-        return;
-    }
     // SAFETY: Chỉ kiểm tra nhanh trạng thái hiển thị; không ẩn đồng bộ bên trong callback hook.
-    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-    if visible && is_explorer_taskbar(hwnd) {
-        let target = NOTIFY_HWND.get();
-        if target != 0 {
-            // SAFETY: `PostMessageW` không chặn Explorer.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(HWND(target as *mut _)),
-                    WM_APP_TRAY_SHOWN,
-                    WPARAM(hwnd.0 as usize),
-                    LPARAM(0),
-                );
+    if id_object == OBJID_WINDOW.0 && id_child == 0 && unsafe { IsWindowVisible(hwnd).as_bool() } && is_explorer_taskbar(hwnd) {
+        SHOWN.with_borrow_mut(|list| list.push(hwnd));
+    }
+}
+
+/// Nghe Explorer cho hiện cửa sổ, và biết khi nào nó tắt.
+struct ExplorerWatch {
+    hooks: Vec<HWINEVENTHOOK>,
+    /// `None` khi chưa có Explorer: khi đó nghe mọi tiến trình để bắt được taskbar mới ngay lúc nó hiện.
+    process: Option<HANDLE>,
+}
+
+impl ExplorerWatch {
+    fn new() -> Self {
+        let mut pid = 0u32;
+        if let Some(tray) = explorer_tray() {
+            // SAFETY: `tray` là taskbar vừa xác minh.
+            unsafe { GetWindowThreadProcessId(tray, Some(&mut pid)) };
+        }
+        // SAFETY: Chỉ xin quyền chờ tiến trình kết thúc; đóng trong `Drop`.
+        let process = (pid != 0).then(|| unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()).flatten();
+        let scope = if process.is_some() { pid } else { 0 };
+        let listen = |event| {
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            // SAFETY: Callback tĩnh chạy trên chính luồng này; gỡ trong `Drop`.
+            unsafe { SetWinEventHook(event, event, None, Some(on_explorer_shown), scope, 0, flags) }
+        };
+        // Win+T, Win+B và lúc thoát toàn màn hình có thể đưa taskbar ra mà không báo "hiện".
+        let events = [EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND];
+        Self { hooks: events.map(listen).into_iter().filter(|h| !h.0.is_null()).collect(), process }
+    }
+}
+
+impl Drop for ExplorerWatch {
+    fn drop(&mut self) {
+        // SAFETY: Gỡ đúng các hook và handle do `new` tạo, trên cùng luồng.
+        unsafe {
+            for h in self.hooks.drain(..) {
+                let _ = UnhookWinEvent(h);
             }
+            if let Some(p) = self.process.take() {
+                let _ = CloseHandle(p);
+            }
+        }
+    }
+}
+
+/// Ẩn những taskbar trong `bars` đang hiện. Thanh nào vừa ẩn mà lại hiện thì chờ hết `REHIDE_COOLDOWN` để không giằng co với
+/// Explorer; trả về lúc cần xem lại.
+fn hide_visible(bars: Vec<HWND>, last: &mut HashMap<isize, Instant>) -> Option<Instant> {
+    let now = Instant::now();
+    let mut again: Option<Instant> = None;
+    for hwnd in bars {
+        // SAFETY: Đọc trạng thái hiển thị của taskbar đã xác minh.
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            continue;
+        }
+        let key = hwnd.0 as isize;
+        match last.get(&key).map(|&at| at + REHIDE_COOLDOWN).filter(|&due| due > now) {
+            Some(due) => again = Some(again.map_or(due, |cur| cur.min(due))),
+            None => {
+                hide_verified(hwnd);
+                last.insert(key, now);
+            }
+        }
+    }
+    again
+}
+
+/// Vòng lặp của luồng theo dõi. Không phụ thuộc luồng giao diện: thanh bận vẽ hay mở bảng thì taskbar gốc vẫn bị
+/// ẩn ngay. Luồng này không gửi tin đồng bộ cho cửa sổ nào nên luồng giao diện chờ nó dừng được.
+fn keep_hidden(stop: HANDLE, notify: HWND, ready: &mpsc::Sender<()>) {
+    let mut msg = MSG::default();
+    // SAFETY: Tạo hàng đợi tin của luồng này trước khi luồng khác gửi tới.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let mut watch = ExplorerWatch::new();
+    let mut last = HashMap::new();
+    let mut again = hide_visible(find_taskbars(), &mut last);
+    let _ = ready.send(());
+    loop {
+        let handles: Vec<HANDLE> = std::iter::once(stop).chain(watch.process).collect();
+        let wait_ms = again.map_or(INFINITE, |at| at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
+        // SAFETY: Mọi handle còn mở suốt lời gọi.
+        let woke = unsafe { MsgWaitForMultipleObjects(Some(&handles), false, wait_ms, QS_ALLINPUT) };
+        if woke == WAIT_OBJECT_0 || woke == WAIT_FAILED {
+            return;
+        }
+        let mut look = false;
+        if handles.len() == 2 && woke.0 == WAIT_OBJECT_0.0 + 1 {
+            // Explorer vừa tắt: nghe mọi tiến trình cho tới khi có taskbar mới.
+            watch.process.take().map(|p| {
+                // SAFETY: Handle của chính `watch`, đã lấy ra nên không bị đóng lần nữa.
+                unsafe { CloseHandle(p) }
+            });
+            watch = ExplorerWatch::new();
+            last.clear();
+            look = true;
+        }
+        // SAFETY: Chỉ đọc và phát tin của luồng này; callback của hook chạy trong lúc đó.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                look |= msg.message == THREAD_LOOK;
+                DispatchMessageW(&msg);
+            }
+        }
+        look |= again.is_some_and(|at| at <= Instant::now());
+        let shown = SHOWN.take();
+        if look || !shown.is_empty() {
+            // Thanh vừa báo hiện thì ẩn thẳng, khỏi duyệt mọi cửa sổ.
+            let next = hide_visible(if look { find_taskbars() } else { shown }, &mut last);
+            again = next.or(again.filter(|_| !look));
+            if watch.process.is_none() && explorer_tray().is_some() {
+                watch = ExplorerWatch::new();
+            }
+            // SAFETY: Không chặn; luồng giao diện lo phần focus và bảng Search.
+            unsafe {
+                let _ = PostMessageW(Some(notify), WM_APP_TRAY_SHOWN, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct Keeper {
+    stop: HANDLE,
+    thread: JoinHandle<()>,
+}
+
+impl Keeper {
+    fn start(notify: HWND) -> Option<Self> {
+        // SAFETY: Event đặt tên theo phiên, dùng chung với tiến trình canh. Bản cũ còn báo hiệu thì xoá đi.
+        let stop = unsafe {
+            let ev = CreateEventW(None, true, false, STOP_EVENT_NAME).ok()?;
+            let _ = ResetEvent(ev);
+            ev
+        };
+        let (tx, rx) = mpsc::channel();
+        let (stop_at, notify_at) = (stop.0 as isize, notify.0 as isize);
+        let thread = std::thread::spawn(move || {
+            keep_hidden(HANDLE(stop_at as *mut _), HWND(notify_at as *mut _), &tx);
+        });
+        let _ = rx.recv_timeout(EXPLORER_WAIT);
+        Some(Self { stop, thread })
+    }
+
+    fn look(&self) {
+        // SAFETY: Luồng còn sống vì `self` giữ handle của nó; tin không kèm con trỏ.
+        unsafe {
+            let _ = PostThreadMessageW(GetThreadId(HANDLE(self.thread.as_raw_handle())), THREAD_LOOK, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Dừng luồng này và tiến trình canh.
+    fn finish(self) {
+        // SAFETY: Event do `start` tạo, chỉ đóng sau khi luồng dùng nó đã thoát.
+        unsafe {
+            let _ = SetEvent(self.stop);
+            let _ = self.thread.join();
+            let _ = CloseHandle(self.stop);
         }
     }
 }
@@ -386,10 +638,9 @@ unsafe extern "system" fn on_explorer_shown(
 pub struct TaskbarHider {
     hidden: bool,
     notify_hwnd: HWND,
-    stop_event: Option<HANDLE>,
-    _guard_child: Option<Child>,
-    hooks: Vec<HWINEVENTHOOK>,
-    last_hide: HashMap<isize, Instant>,
+    /// Số lần thanh vừa được mở lại sau sự cố, để tiến trình canh biết lúc nào nên thôi.
+    retries: u32,
+    keeper: Option<Keeper>,
     /// Lúc taskbar đang ẩn bắt đầu giữ focus mà không mở menu nào.
     focus_stuck: Option<Instant>,
     /// Lúc thanh nhận focus để mở một bảng của Windows.
@@ -397,14 +648,12 @@ pub struct TaskbarHider {
 }
 
 impl TaskbarHider {
-    pub fn new(notify_hwnd: HWND) -> Self {
+    pub fn new(notify_hwnd: HWND, retries: u32) -> Self {
         Self {
             hidden: false,
             notify_hwnd,
-            stop_event: None,
-            _guard_child: None,
-            hooks: Vec::new(),
-            last_hide: HashMap::new(),
+            retries,
+            keeper: None,
             focus_stuck: None,
             lent: None,
         }
@@ -425,51 +674,20 @@ impl TaskbarHider {
         }
     }
 
-    /// Explorer vừa khởi động lại: taskbar của nó là cửa sổ mới, thuộc tiến trình mới.
-    pub fn explorer_restarted(&mut self) {
+    /// Explorer vừa khởi động lại, đổi màn hình hoặc máy vừa thức dậy: Windows có thể đã đặt lại chế độ tự ẩn hay
+    /// dựng lại taskbar mà không báo.
+    pub fn renew(&self) {
         if self.hidden {
-            self.last_hide.clear();
-            self.cover(&find_taskbars());
+            set_autohide(true);
+            if let Some(k) = &self.keeper {
+                k.look();
+            }
         }
     }
 
-    fn cover(&mut self, bars: &[HWND]) {
-        self.install_hooks(bars);
-        set_autohide(true);
-        for &hwnd in bars {
-            hide_verified(hwnd);
-            self.last_hide.insert(hwnd.0 as isize, Instant::now());
-        }
-    }
-
-    /// Ẩn lại ngay nếu Explorer tự cho hiện taskbar (ví dụ khi mở Start menu trên Windows 11).
-    /// Đồng thời lấy lại focus nếu taskbar đang ẩn giữ nó.
-    /// Trả về `Some(ms)` nếu cần gọi lại: còn thanh đang chờ ẩn, hoặc focus đang ở taskbar ẩn.
+    /// Lấy lại focus nếu taskbar đang ẩn giữ nó. Trả về `Some(ms)` nếu cần gọi lại.
     pub fn ensure_hidden(&mut self) -> Option<u32> {
-        if !self.hidden {
-            return None;
-        }
-        let now = Instant::now();
-        let mut retry_ms = self.release_focus(now);
-        for hwnd in find_taskbars() {
-            // SAFETY: Đọc trạng thái hiển thị của taskbar đã xác minh.
-            let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-            if !visible {
-                continue;
-            }
-            let key = hwnd.0 as isize;
-            if let Some(&prev) = self.last_hide.get(&key) {
-                let elapsed = now.duration_since(prev);
-                if elapsed < REHIDE_COOLDOWN {
-                    let wait = (REHIDE_COOLDOWN - elapsed).as_millis().max(1) as u32;
-                    retry_ms = Some(retry_ms.map_or(wait, |cur| cur.min(wait)));
-                    continue;
-                }
-            }
-            hide_verified(hwnd);
-            self.last_hide.insert(key, now);
-        }
-        retry_ms
+        if self.hidden { self.release_focus(Instant::now()) } else { None }
     }
 
     /// Gọi ngay trước khi mở một bảng của Windows. Ứng dụng quyền quản trị đang ở trước thì thanh nhận
@@ -526,109 +744,89 @@ impl TaskbarHider {
         Some(FOCUS_POLL_MS)
     }
 
-    fn install_hooks(&mut self, bars: &[HWND]) {
-        self.remove_hooks();
-        NOTIFY_HWND.set(self.notify_hwnd.0 as isize);
-        let pid = explorer_pid(bars);
-        for event in [EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED] {
-            // SAFETY: Hook chỉ lắng nghe `explorer.exe` (hoặc toàn cục nếu chưa lấy được PID),
-            // gỡ sạch trong `remove_hooks` / `Drop`.
-            let h = unsafe {
-                SetWinEventHook(
-                    event,
-                    event,
-                    None,
-                    Some(on_explorer_shown),
-                    pid,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                )
-            };
-            if !h.0.is_null() {
-                self.hooks.push(h);
-            }
-        }
-    }
-
-    fn remove_hooks(&mut self) {
-        NOTIFY_HWND.set(0);
-        for h in self.hooks.drain(..) {
-            // SAFETY: Gỡ đúng handle do `SetWinEventHook` tạo.
-            unsafe {
-                let _ = UnhookWinEvent(h);
-            }
-        }
-    }
-
     fn hide(&mut self) {
         let Some(path) = state_path() else {
             return;
         };
+        // Ẩn trước mọi việc khác: Explorer mới mở có thể trả lời chậm. Sau đó mới bật tự ẩn, để taskbar không kịp
+        // trượt ra trượt vào trước mắt người dùng.
+        self.keeper = Keeper::start(self.notify_hwnd);
         if !path.exists() {
+            wait_until(EXPLORER_WAIT, || get_autohide().is_some());
             let st = SavedState {
-                autohide: get_autohide(),
+                autohide: get_autohide().unwrap_or(false),
                 areas: current_areas(),
             };
             if save_state(&path, &st).is_err() {
+                self.let_go();
+                restore_now();
                 return;
             }
         }
 
-        // SAFETY: Event đặt tên cục bộ theo phiên người dùng hiện tại.
-        let stop_ev = unsafe { CreateEventW(None, true, false, STOP_EVENT_NAME) }.ok();
-        let guard_child = std::env::current_exe().ok().and_then(|exe| {
-            Command::new(exe)
-                .arg("--guard")
-                .arg(std::process::id().to_string())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()
-        });
-        self.stop_event = stop_ev;
-        self._guard_child = guard_child;
-
-        self.cover(&find_taskbars());
+        spawn_self(&["--guard", &std::process::id().to_string(), &self.retries.to_string()]);
+        set_autohide(true);
         self.hidden = true;
+    }
+
+    /// Dừng mọi việc đang làm với taskbar gốc.
+    fn let_go(&mut self) {
+        self.hidden = false;
+        if let Some(k) = self.keeper.take() {
+            k.finish();
+        }
     }
 
     pub fn restore(&mut self) {
         // Lúc thoát được gọi nhiều lần; lần sau không còn bản lưu để biết người dùng có bật tự ẩn hay không.
-        if !self.hidden {
-            return;
+        if self.hidden {
+            self.let_go();
+            restore_now();
         }
-        self.remove_hooks();
-        self.last_hide.clear();
-        if let Some(ev) = self.stop_event.take() {
-            // SAFETY: Báo hiệu guard thoát sạch.
-            unsafe {
-                let _ = SetEvent(ev);
-                let _ = CloseHandle(ev);
-            }
+    }
+
+    /// Tắt máy khi thanh khởi động cùng Windows: để nguyên chế độ tự ẩn và bản lưu. Lần đăng nhập sau Windows mở
+    /// các ứng dụng khởi động lần lượt, thanh có thể phải chờ hơn mười giây, và trong lúc đó taskbar gốc
+    /// không nằm sẵn trên màn hình.
+    pub fn leave_for_next_logon(&mut self) {
+        if self.hidden {
+            self.let_go();
         }
-        if let Ok(ev) =
-            // SAFETY: Phòng hờ handle dừng tạo từ phiên trước.
-            unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE | EVENT_MODIFY_STATE, false, STOP_EVENT_NAME) }
-        {
-            // SAFETY: Handle hợp lệ vừa mở.
-            unsafe {
-                let _ = SetEvent(ev);
-                let _ = CloseHandle(ev);
-            }
-        }
-        self._guard_child = None;
-        restore_now();
-        self.hidden = false;
     }
 }
 
 impl Drop for TaskbarHider {
     fn drop(&mut self) {
-        if self.hidden {
-            self.restore();
-        } else {
-            self.remove_hooks();
-        }
+        self.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reopening_stops_after_repeated_crashes() {
+        let quick = Duration::from_secs(2);
+        let crash = 0xC000_0409;
+        assert_eq!(next_retry(crash, 0, quick), Some(1));
+        assert_eq!(next_retry(crash, 2, quick), Some(3));
+        assert_eq!(next_retry(crash, 3, quick), None);
+        // Chạy ổn một lúc rồi mới chết thì tính lại từ đầu.
+        assert_eq!(next_retry(crash, 3, RETRY_WINDOW), Some(1));
+        // "End task" là ý người dùng, không mở lại.
+        assert_eq!(next_retry(ENDED_BY_USER, 0, RETRY_WINDOW), None);
+    }
+
+    #[test]
+    fn saved_state_round_trips_and_ignores_old_areas() {
+        let path = std::env::temp_dir().join(format!("taskbarui-test-{}.state", std::process::id()));
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let st = SavedState { autohide: true, areas: vec![ScreenArea { work: RECT { bottom: 1032, ..screen }, screen }] };
+        save_state(&path, &st).unwrap();
+        assert_eq!(load_state(&path), st);
+        fs::write(&path, "autohide=1\narea=0,0,1920,1032\n").unwrap();
+        assert_eq!(load_state(&path), SavedState { autohide: true, areas: Vec::new() });
+        fs::remove_file(&path).unwrap();
     }
 }

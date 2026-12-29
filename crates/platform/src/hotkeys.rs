@@ -1,6 +1,6 @@
 //! Hook phím tắt toàn cục nhẹ:
-//! - Phím **Win đơn** mở Start Menu riêng của TaskbarUI.
-//! - `Win+S` mở bảng tìm kiếm của TaskbarUI.
+//! - Phím **Win đơn** mở Start Menu riêng của SmallTaskbar.
+//! - `Win+S` mở bảng tìm kiếm của SmallTaskbar.
 //! - Mọi tổ hợp `Win+E`, `Win+R`, `Win+D`, `Win+L`, `Win+Shift+S`, ... đi qua nguyên vẹn.
 //! - Hỗ trợ `Win+1..9` khi taskbar Windows đang ẩn.
 //!

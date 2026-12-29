@@ -239,7 +239,7 @@ impl ControlWindow {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 CC_CLASS,
-                w!("TaskbarUI Control Center"),
+                w!("SmallTaskbar Control Center"),
                 WS_POPUP,
                 0,
                 0,

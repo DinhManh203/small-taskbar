@@ -33,7 +33,9 @@ use taskbar_platform::taskbar::{self, TaskbarHider};
 use taskbar_platform::{account, autostart, clock, config_file, quick, shell_ui, start_apps, status, sysinfo, wallpaper};
 use taskbar_ui::{BarEvent, BarView, BarWindow, ControlAction, Panel, Placement};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SPI_SETDESKWALLPAPER, WM_APP, WM_SETTINGCHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PBT_APMRESUMEAUTOMATIC, PostMessageW, SPI_SETDESKWALLPAPER, WM_APP, WM_POWERBROADCAST, WM_SETTINGCHANGE,
+};
 
 /// Start và Search gốc dùng chung một cửa sổ và đổi hình ngay sau khi hiện. Search có ô gõ ở chỗ dock,
 /// Start thì không; hình phải đứng yên đủ lâu mới chắc là bảng nào.
@@ -66,10 +68,14 @@ const WM_APP_NOTICES_READY: u32 = WM_APP + 14;
 const WM_APP_LATER: u32 = WM_APP + 15;
 const LATER_EXPLORER: usize = 0;
 const LATER_WALLPAPER: usize = 1;
+const LATER_SCAN: usize = 2;
+/// Lúc đăng nhập mọi ứng dụng khởi động cùng tranh CPU, nên quét ứng dụng cho Start sau chừng này. Người dùng mở
+/// Start sớm hơn thì quét ngay lúc đó.
+const SCAN_DELAY: Duration = Duration::from_secs(30);
 
 /// Windows nhả chỗ của taskbar gốc chậm hơn lúc thanh khởi động, nên xin lại vị trí sau đó để
-/// thanh không bị đẩy lên một nấc.
-fn resync_after_startup(notify: isize) {
+/// thanh không bị đẩy lên một nấc. Đổi màn hình hay thức dậy cũng cần, vì Explorer dựng lại taskbar của nó.
+fn resync_soon(notify: isize) {
     std::thread::spawn(move || {
         for wait_ms in [800, 2200] {
             std::thread::sleep(std::time::Duration::from_millis(wait_ms));
@@ -276,9 +282,26 @@ fn refresh_quick(slot: &QuickSlot, notify: isize, task: Option<RadioTask>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Some(pos) = args.iter().position(|a| a == "--guard") {
-        let pid = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        std::process::exit(taskbar::run_guard(pid));
+    // Các số đứng sau cờ `flag`, `None` nếu không có cờ đó.
+    let numbers = |flag: &str| {
+        let pos = args.iter().position(|a| a == flag)?;
+        let at = |i: usize| args.get(pos + i).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        Some((at(1), at(2)))
+    };
+    if let Some((pid, retries)) = numbers("--guard") {
+        std::process::exit(taskbar::run_guard(pid, retries));
+    }
+    if let Some((pid, retries)) = numbers("--watch") {
+        std::process::exit(taskbar::watch_bar(pid, retries));
+    }
+    if args.iter().any(|a| a == autostart::LOGON_ARG) {
+        // Người dùng đã tắt khởi động cùng Windows (cả trong Task Manager) thì gỡ luôn tác vụ.
+        if autostart::is_enabled() {
+            taskbar::open_at_logon();
+        } else {
+            let _ = autostart::sync_logon_task();
+        }
+        return;
     }
     if args.iter().any(|a| a == "--restore") {
         taskbar::restore_command(taskbar_ui::bar::CLASS_NAME);
@@ -289,9 +312,12 @@ fn main() {
     if !autostart::claim_single_instance() {
         return;
     }
-    if let Err(err) = start() {
+    let _ = autostart::adopt_old_entry();
+    taskbar::wait_for_explorer();
+    let early = args.iter().any(|a| a == taskbar::EARLY_ARG);
+    if let Err(err) = start(numbers("--retry").map_or(0, |n| n.0), early) {
         taskbar::restore_now();
-        eprintln!("TaskbarUI lỗi khởi chạy: {err}");
+        eprintln!("SmallTaskbar lỗi khởi chạy: {err}");
         std::process::exit(1);
     }
 }
@@ -331,7 +357,7 @@ fn to_view(st: &AppState) -> BarView {
     }
 }
 
-fn start() -> windows::core::Result<()> {
+fn start(retries: u32, early: bool) -> windows::core::Result<()> {
     taskbar_platform::display::enable_dpi_aware();
     let monitor = taskbar_platform::display::primary_monitor();
     let now = clock::now();
@@ -709,6 +735,7 @@ fn start() -> windows::core::Result<()> {
             }
             BarEvent::DisplayChanged => {
                 sync_cb(false);
+                resync_soon(hwnd_cb.get());
                 None
             }
             BarEvent::Reorder { hwnd, to } => {
@@ -889,6 +916,7 @@ fn start() -> windows::core::Result<()> {
                     }
                     MenuAction::ToggleAutostart => {
                         let _ = autostart::set_enabled(!autostart::is_enabled());
+                        std::thread::spawn(autostart::sync_logon_task);
                     }
                     MenuAction::OpenUri(uri) => open_shell(&|| start_apps::open_settings(uri)),
                     MenuAction::OpenConfig => config_file::open_in_editor(),
@@ -918,13 +946,17 @@ fn start() -> windows::core::Result<()> {
                 tend_shell_cb();
                 None
             }
-            BarEvent::Closing => {
+            BarEvent::Closing | BarEvent::SessionEnding => {
                 // Tắt máy có thể chen vào giữa một lời gọi khác đang mượn các đối tượng này.
                 if let Some(mut ab) = ab_cb.borrow().as_ref().and_then(|ab| ab.try_borrow_mut().ok()) {
                     ab.release();
                 }
                 if let Some(mut h) = hider_cb.borrow().as_ref().and_then(|h| h.try_borrow_mut().ok()) {
-                    h.restore();
+                    if event == BarEvent::SessionEnding && autostart::is_enabled() {
+                        h.leave_for_next_logon();
+                    } else {
+                        h.restore();
+                    }
                 }
                 None
             }
@@ -962,7 +994,19 @@ fn start() -> windows::core::Result<()> {
         StartAction::Power(kind) => start_apps::run_power(kind),
         StartAction::Close => {}
     });
-    scan_start_apps(&scanned_apps, own_hwnd.get(), state.borrow().config.start_all_apps);
+    if early {
+        let notify = own_hwnd.get();
+        std::thread::spawn(move || {
+            std::thread::sleep(SCAN_DELAY);
+            // SAFETY: Như `resync_soon`.
+            unsafe {
+                let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
+                let _ = PostMessageW(Some(hwnd), WM_APP_LATER, WPARAM(LATER_SCAN), LPARAM(0));
+            }
+        });
+    } else {
+        scan_start_apps(&scanned_apps, own_hwnd.get(), state.borrow().config.start_all_apps);
+    }
 
     // Khởi tạo AppBar, Watcher cửa sổ, Phím tắt và Bộ ẩn taskbar an toàn (kèm guard).
     let appbar = Rc::new(RefCell::new(AppBar::new(bar.hwnd())));
@@ -973,7 +1017,7 @@ fn start() -> windows::core::Result<()> {
     let hotkeys = Rc::new(Hotkeys::start(bar.hwnd()));
     *hotkeys_slot.borrow_mut() = Some(Rc::clone(&hotkeys));
 
-    let hider = Rc::new(RefCell::new(TaskbarHider::new(bar.hwnd())));
+    let hider = Rc::new(RefCell::new(TaskbarHider::new(bar.hwnd(), retries)));
     *hider_slot.borrow_mut() = Some(Rc::clone(&hider));
 
     let raw_sync = Rc::clone(&sync_appbar);
@@ -999,8 +1043,16 @@ fn start() -> windows::core::Result<()> {
     bar.set_raw_handler(move |msg, wp, lp| {
         apps::bar_activated_by_panel(raw_bar, msg, wp, lp);
         if AppBar::is_pos_changed(msg, wp) || msg == WM_APP_RESYNC {
+            if msg == WM_APP_RESYNC
+                && let Some(h) = raw_hider.borrow().as_ref()
+            {
+                h.borrow().renew();
+            }
             raw_sync(false);
             true
+        } else if msg == WM_POWERBROADCAST && wp == PBT_APMRESUMEAUTOMATIC as usize {
+            resync_soon(raw_bar.0 as isize);
+            false
         } else if let Some(fs) = AppBar::fullscreen_event(msg, wp, lp) {
             let fs = fs && !shell_ui::overlay_is_foreground();
             let glass_ok = taskbar_ui::glass::is_supported();
@@ -1020,12 +1072,15 @@ fn start() -> windows::core::Result<()> {
         } else if msg == WM_SETTINGCHANGE && wp == SPI_SETDESKWALLPAPER.0 as usize {
             do_later(LATER_WALLPAPER);
             false
+        } else if msg == WM_APP_LATER && wp == LATER_SCAN {
+            scan_start_apps(&raw_scanned, raw_bar.0 as isize, raw_state.borrow().config.start_all_apps);
+            true
         } else if msg == WM_APP_LATER && wp == LATER_WALLPAPER {
             refresh_tint();
             true
         } else if msg == WM_APP_LATER {
             if let Some(h) = raw_hider.borrow().as_ref() {
-                h.borrow_mut().explorer_restarted();
+                h.borrow().renew();
             }
             raw_sync(true);
             true
@@ -1221,10 +1276,11 @@ fn start() -> windows::core::Result<()> {
     refresh_quick(&quick_slot, own_hwnd.get(), None);
     sync_appbar(false);
     sync_tray();
-    resync_after_startup(own_hwnd.get());
+    resync_soon(own_hwnd.get());
     refresh_apps();
     repaint_bar();
     bar.schedule_tick(first_delay);
+    std::thread::spawn(autostart::sync_logon_task);
 
     taskbar_ui::run();
     tray_slot.borrow_mut().take();

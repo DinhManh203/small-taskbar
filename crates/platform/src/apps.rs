@@ -55,7 +55,7 @@ thread_local! {
     static TARGET_HWND: Cell<isize> = const { Cell::new(0) };
     /// Đã gửi `WM_APP_APPS_CHANGED` nhưng chưa quét: gộp chuỗi sự kiện dồn dập thành một lượt quét.
     static NOTIFY_PENDING: Cell<bool> = const { Cell::new(false) };
-    /// Cửa sổ foreground gần nhất không thuộc TaskbarUI, giữ app đang chọn khi menu của thanh nhận focus.
+    /// Cửa sổ foreground gần nhất không thuộc SmallTaskbar, giữ app đang chọn khi menu của thanh nhận focus.
     static LAST_FOREIGN_FG: Cell<isize> = const { Cell::new(0) };
 }
 

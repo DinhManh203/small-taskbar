@@ -1,4 +1,4 @@
-//! Thư viện biểu tượng vector Direct2D viết mới cho TaskbarUI:
+//! Thư viện biểu tượng vector Direct2D viết mới cho SmallTaskbar:
 //! sắc nét ở mọi mức DPI, không phụ thuộc ảnh bitmap hay gói icon ngoài.
 
 use std::f32::consts::PI;

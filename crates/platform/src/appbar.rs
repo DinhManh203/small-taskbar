@@ -4,6 +4,7 @@ use std::mem::size_of;
 
 use taskbar_core::config::Edge;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect};
 use windows::Win32::UI::Shell::{
     ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABN_FULLSCREENAPP,
     ABN_POSCHANGED, APPBARDATA, SHAppBarMessage,
@@ -47,6 +48,23 @@ fn call_shell(msg: u32, data: &mut APPBARDATA) -> usize {
     data.cbSize = size_of::<APPBARDATA>() as u32;
     // SAFETY: `cbSize` khớp kích thước `APPBARDATA` và mọi trường bên trong hợp lệ suốt lời gọi.
     unsafe { SHAppBarMessage(msg, data) }
+}
+
+/// Windows đang chừa đúng dải này, sát mép `edge` của màn hình.
+fn holds(work: RECT, monitor: RECT, band: Band, edge: Edge, thickness: i32) -> bool {
+    let across = band.left == monitor.left && band.right == monitor.right && band.bottom - band.top == thickness;
+    across
+        && match edge {
+            Edge::Bottom => band.bottom == monitor.bottom && work.bottom == band.top,
+            Edge::Top => band.top == monitor.top && work.top == band.bottom,
+        }
+}
+
+fn work_area(monitor: RECT) -> Option<RECT> {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: Chỉ đọc; `info` khai đúng `cbSize` và sống suốt lời gọi.
+    let ok = unsafe { GetMonitorInfoW(MonitorFromRect(&monitor, MONITOR_DEFAULTTONULL), &mut info) }.as_bool();
+    ok.then_some(info.rcWork)
 }
 
 impl AppBar {
@@ -123,6 +141,14 @@ impl AppBar {
         }
         let thickness = reserved_px.max(1);
         let below = edge == Edge::Bottom;
+        let screen = RECT { left: monitor.x, top: monitor.y, right: monitor.x + monitor.w, bottom: monitor.y + monitor.h };
+        // Mỗi lần `ABM_SETPOS` Explorer lại cho taskbar của nó hiện ra một thoáng, rồi báo đổi chỗ, khiến ta xin lại
+        // lần nữa. Đã có đúng chỗ thì không xin.
+        if let Some(band) = self.last_band
+            && work_area(screen).is_some_and(|work| holds(work, screen, band, edge, thickness))
+        {
+            return Some(band);
+        }
         let mut data = APPBARDATA {
             uEdge: if below { ABE_BOTTOM } else { ABE_TOP },
             rc: RECT {
@@ -172,5 +198,27 @@ impl AppBar {
 impl Drop for AppBar {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asks_again_only_when_the_space_is_missing() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let below = Band { left: 0, top: 1030, right: 1920, bottom: 1080 };
+        let work = |top, bottom| RECT { top, bottom, ..screen };
+        assert!(holds(work(0, 1030), screen, below, Edge::Bottom, 50));
+        // Windows chưa chừa chỗ, chừa cho thanh khác, hay chiều cao vừa đổi.
+        assert!(!holds(work(0, 1080), screen, below, Edge::Bottom, 50));
+        assert!(!holds(work(0, 982), screen, below, Edge::Bottom, 50));
+        assert!(!holds(work(0, 1030), screen, below, Edge::Bottom, 60));
+        // Bị taskbar gốc đẩy lên một nấc.
+        let pushed = Band { top: 982, bottom: 1032, ..below };
+        assert!(!holds(work(0, 982), screen, pushed, Edge::Bottom, 50));
+        let above = Band { top: 0, bottom: 50, ..below };
+        assert!(holds(work(50, 1080), screen, above, Edge::Top, 50));
     }
 }

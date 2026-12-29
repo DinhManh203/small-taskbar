@@ -23,7 +23,7 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE,
@@ -38,7 +38,11 @@ use crate::text::TextEngine;
 const MENU_CLASS: PCWSTR = w!("TaskbarUiPopupMenu");
 const TIP_CLASS: PCWSTR = w!("TaskbarUiTooltip");
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const MENU_W: f32 = 228.0;
+const MENU_MIN_W: f32 = 200.0;
+const MENU_MAX_W: f32 = 340.0;
+/// Lề trái (chừa dấu chọn) cộng lề phải quanh nhãn.
+const LABEL_X: f32 = 28.0;
+const LABEL_INSET: f32 = LABEL_X + 14.0;
 const ITEM_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const PAD: f32 = 5.0;
@@ -239,6 +243,7 @@ struct MenuState {
     radius: Cell<f32>,
     show_border: Cell<bool>,
     scale: Cell<f32>,
+    width: Cell<f32>,
     tracking: Cell<bool>,
     on_pick: Rc<dyn Fn(MenuAction)>,
 }
@@ -286,6 +291,7 @@ impl PopupMenu {
             radius: Cell::new(4.0),
             show_border: Cell::new(false),
             scale: Cell::new(1.0),
+            width: Cell::new(MENU_MIN_W),
             tracking: Cell::new(false),
             on_pick: Rc::new(on_pick),
         });
@@ -301,6 +307,7 @@ impl PopupMenu {
         items: Vec<MenuItem>,
         anchor_x: i32,
         anchor_y: i32,
+        above: bool,
         mon: (i32, i32, i32, i32),
         scale: f32,
         palette: Palette,
@@ -319,14 +326,20 @@ impl PopupMenu {
             y += ITEM_H;
         }
         let logical_h = y + PAD;
-        let phys_w = (MENU_W * scale).round().max(1.0) as i32;
+        let label_w = items
+            .iter()
+            .map(|it| self.state.text.measure_width(&it.label, &self.state.text.menu_fmt, MENU_MAX_W))
+            .fold(0.0, f32::max);
+        let menu_w = (label_w.ceil() + LABEL_INSET).clamp(MENU_MIN_W, MENU_MAX_W);
+        self.state.width.set(menu_w);
+        let phys_w = (menu_w * scale).round().max(1.0) as i32;
         let phys_h = (logical_h * scale).round().max(1.0) as i32;
 
         let x = anchor_x.clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
-        let y_px = if anchor_y + phys_h + 4 > mon.1 + mon.3 {
+        let y_px = if above {
             (anchor_y - phys_h).max(mon.1 + 4)
         } else {
-            anchor_y.max(mon.1 + 4)
+            anchor_y.min(mon.1 + mon.3 - phys_h - 4)
         };
 
         *self.state.items.borrow_mut() = items;
@@ -368,6 +381,11 @@ impl PopupMenu {
         }
     }
 
+    pub fn is_visible(&self) -> bool {
+        // SAFETY: Chỉ đọc trạng thái hiển thị của cửa sổ menu.
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
     pub fn hide(&self) {
         // SAFETY: Ẩn cửa sổ menu; bỏ qua lỗi.
         unsafe {
@@ -407,14 +425,14 @@ impl MenuState {
         let items = self.items.borrow();
         let rects = self.rects.borrow();
         let b = 1.0 / scale;
+        let menu_w = self.width.get();
 
         let _ = self.painter.repaint(&surface, scale, |rt| {
-            let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(mut_b), Some(red_b), Some(acc_b)) = (
+            let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(red_b), Some(acc_b)) = (
                 solid(rt, pal.popup_bg),
                 solid(rt, pal.hover),
                 solid(rt, pal.divider),
                 solid(rt, pal.text),
-                solid(rt, pal.muted),
                 solid(rt, Color::rgb(0xFF7B72)),
                 solid(rt, pal.accent),
             ) else {
@@ -426,7 +444,7 @@ impl MenuState {
                     rect: D2D_RECT_F {
                         left: 0.0,
                         top: 0.0,
-                        right: MENU_W,
+                        right: menu_w,
                         bottom: logical_h,
                     },
                     radiusX: rad,
@@ -443,7 +461,7 @@ impl MenuState {
                             &D2D_RECT_F {
                                 left: 10.0,
                                 top: sy,
-                                right: MENU_W - 10.0,
+                                right: menu_w - 10.0,
                                 bottom: sy + b,
                             },
                             &sep_b,
@@ -454,7 +472,7 @@ impl MenuState {
                             rect: D2D_RECT_F {
                                 left: PAD,
                                 top,
-                                right: MENU_W - PAD,
+                                right: menu_w - PAD,
                                 bottom: top + h,
                             },
                             radiusX: rad.min(4.0),
@@ -462,32 +480,17 @@ impl MenuState {
                         };
                         rt.FillRoundedRectangle(&rr, &hov_b);
                     }
-                    if let Some(checked) = item.checked {
-                        let dot_b = if checked { &acc_b } else { &sep_b };
-                        rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F {
-                                    left: 12.0,
-                                    top: top + (h - 8.0) * 0.5,
-                                    right: 20.0,
-                                    bottom: top + (h + 8.0) * 0.5,
-                                },
-                                radiusX: 2.0,
-                                radiusY: 2.0,
-                            },
-                            dot_b,
-                        );
+                    if item.checked == Some(true) {
+                        self.text.draw(rt, crate::glyph::CHECK, &self.text.icon_small_fmt, (8.0, top, 18.0, h), &acc_b);
                     }
                     let fg = if item.danger {
                         &red_b
-                    } else if hovered == Some(i) {
-                        &txt_b
                     } else {
-                        &mut_b
+                        &txt_b
                     };
-                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, MENU_W - 38.0, h, false) {
+                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, menu_w - LABEL_INSET, h, false) {
                         rt.DrawTextLayout(
-                            Vector2 { x: 28.0, y: top },
+                            Vector2 { x: LABEL_X, y: top },
                             &layout,
                             fg,
                             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,

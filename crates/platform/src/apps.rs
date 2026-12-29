@@ -3,25 +3,30 @@
 
 use std::cell::Cell;
 use std::mem::size_of;
+use std::path::Path;
 
 use taskbar_core::data::WindowEntry;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_D,
-    VK_LWIN,
+    VK_L, VK_LCONTROL, VK_LWIN,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
-    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
     IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
@@ -36,6 +41,10 @@ pub const WM_APP_APPS_CHANGED: u32 = WM_APP + 2;
 
 thread_local! {
     static TARGET_HWND: Cell<isize> = const { Cell::new(0) };
+    /// Đã gửi `WM_APP_APPS_CHANGED` nhưng chưa quét: gộp chuỗi sự kiện dồn dập thành một lượt quét.
+    static NOTIFY_PENDING: Cell<bool> = const { Cell::new(false) };
+    /// Cửa sổ foreground gần nhất không thuộc TaskbarUI, giữ app đang chọn khi menu của thanh nhận focus.
+    static LAST_FOREIGN_FG: Cell<isize> = const { Cell::new(0) };
 }
 
 pub struct AppWatcher {
@@ -100,17 +109,61 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let target = TARGET_HWND.get();
-    if target != 0 {
+    if target != 0 && !NOTIFY_PENDING.replace(true) {
         // SAFETY: `PostMessageW` không chặn hook; cửa sổ đóng thì Windows bỏ qua.
-        unsafe {
-            let _ = PostMessageW(
+        let posted = unsafe {
+            PostMessageW(
                 Some(HWND(target as *mut _)),
                 WM_APP_APPS_CHANGED,
                 WPARAM(0),
                 LPARAM(0),
-            );
+            )
+        };
+        if posted.is_err() {
+            NOTIFY_PENDING.set(false);
         }
     }
+}
+
+/// Cửa sổ chính đang được dùng: hộp thoại con quy về cửa sổ sở hữu nó.
+fn foreground_main_window() -> HWND {
+    // SAFETY: Chỉ truy vấn cửa sổ foreground và tiến trình của nó.
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return HWND(LAST_FOREIGN_FG.get() as *mut _);
+        }
+        let root = GetAncestor(fg, GA_ROOTOWNER);
+        let main = if root.0.is_null() { fg } else { root };
+        LAST_FOREIGN_FG.set(main.0 as isize);
+        main
+    }
+}
+
+/// AppUserModelID gắn trên cửa sổ (app Store, PWA, hồ sơ trình duyệt riêng), nếu có.
+fn window_aumid(hwnd: HWND) -> Option<String> {
+    // SAFETY: Property store đọc từ cửa sổ hiện tại; chuỗi do Shell cấp được giải phóng sau khi sao chép.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let raw = PropVariantToStringAlloc(&value).ok()?;
+        let id = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        id.filter(|s| !s.is_empty())
+    }
+}
+
+/// App Store chạy trong vỏ `ApplicationFrameHost.exe` nên đường dẫn exe không nói lên ứng dụng nào.
+fn is_frame_host(exe: &str) -> bool {
+    Path::new(exe)
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
+}
+
+fn store_app_target(aumid: &str) -> String {
+    format!(r"shell:AppsFolder\{aumid}")
 }
 
 pub fn enumerate(icons: &mut IconCache, own_hwnds: &[isize]) -> Vec<WindowEntry> {
@@ -134,8 +187,10 @@ pub fn enumerate(icons: &mut IconCache, own_hwnds: &[isize]) -> Vec<WindowEntry>
         BOOL(1)
     }
 
-    // SAFETY: `GetShellWindow` và `GetForegroundWindow` luôn an toàn trên luồng UI.
-    let (shell, fg) = unsafe { (GetShellWindow(), GetForegroundWindow()) };
+    NOTIFY_PENDING.set(false);
+    let fg = foreground_main_window();
+    // SAFETY: `GetShellWindow` luôn an toàn trên luồng UI.
+    let shell = unsafe { GetShellWindow() };
     let mut ctx = Ctx {
         own: own_hwnds,
         shell,
@@ -156,14 +211,24 @@ pub fn enumerate(icons: &mut IconCache, own_hwnds: &[isize]) -> Vec<WindowEntry>
             continue;
         }
         let exe_path = process_exe_path(hwnd).unwrap_or_default();
-        let icon = icons.get(hwnd, &exe_path);
+        let aumid = window_aumid(hwnd);
+        let icon = match &aumid {
+            Some(id) if is_frame_host(&exe_path) => icons.get(hwnd, &store_app_target(id)),
+            _ => icons.get(hwnd, &exe_path),
+        };
+        let app_id = match aumid {
+            Some(id) => id,
+            // Không rõ là app nào thì để riêng từng cửa sổ thay vì gom nhầm.
+            None if exe_path.is_empty() || is_frame_host(&exe_path) => format!("hwnd:{}", hwnd.0 as isize),
+            None => exe_path.to_lowercase(),
+        };
         // SAFETY: `hwnd` vừa lấy từ lượt duyệt cửa sổ hiện tại.
         let minimized = unsafe { IsIconic(hwnd).as_bool() };
         live_ids.push(hwnd.0 as isize);
         out.push(WindowEntry {
             hwnd: hwnd.0 as isize,
             title,
-            exe: exe_path,
+            app_id,
             icon,
             active,
             minimized,
@@ -272,14 +337,28 @@ pub fn activate_or_toggle(raw_hwnd: isize) {
         if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-        } else if GetForegroundWindow() == hwnd {
+        if !IsIconic(hwnd).as_bool() && foreground_main_window() == hwnd {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
         } else {
-            let _ = SetForegroundWindow(hwnd);
+            activate(raw_hwnd);
         }
+    }
+}
+
+/// Đưa cửa sổ lên trước, khôi phục nếu đang thu nhỏ; ưu tiên hộp thoại đang mở của nó.
+pub fn activate(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Kiểm tra tồn tại rồi đổi trạng thái / focus.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let popup = GetLastActivePopup(hwnd);
+        let target = if IsWindowVisible(popup).as_bool() { popup } else { hwnd };
+        let _ = SetForegroundWindow(target);
     }
 }
 
@@ -331,7 +410,11 @@ pub fn launch_new_instance(raw_hwnd: isize) {
     let Some(exe) = process_exe_path(hwnd) else {
         return;
     };
-    let path = HSTRING::from(exe);
+    let target = match window_aumid(hwnd) {
+        Some(id) if is_frame_host(&exe) => store_app_target(&id),
+        _ => exe,
+    };
+    let path = HSTRING::from(target);
     // SAFETY: Khởi chạy file exe lấy từ tiến trình cửa sổ đích.
     unsafe {
         let _ = ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL);
@@ -354,6 +437,18 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 pub fn open_start() {
     let inputs = [key_input(VK_LWIN, false), key_input(VK_LWIN, true)];
     // SAFETY: Gửi cặp nhấn/nhả `VK_LWIN` chuẩn qua `SendInput`.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Bật/tắt phụ đề trực tiếp của Windows 11 (`Win+Ctrl+L`).
+pub fn toggle_live_captions() {
+    let keys = [VK_LWIN, VK_LCONTROL, VK_L];
+    let down = keys.iter().map(|&k| key_input(k, false));
+    let up = keys.iter().rev().map(|&k| key_input(k, true));
+    let inputs: Vec<INPUT> = down.chain(up).collect();
+    // SAFETY: Gửi tổ hợp phím chuẩn qua `SendInput`.
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }

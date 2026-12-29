@@ -23,7 +23,8 @@ impl PartialEq for Pic {
 pub struct WindowEntry {
     pub hwnd: isize,
     pub title: String,
-    pub exe: String,
+    /// Khoá nhận diện ứng dụng: AppUserModelID của cửa sổ, hoặc đường dẫn exe chữ thường.
+    pub app_id: String,
     pub icon: Option<Pic>,
     pub active: bool,
     pub minimized: bool,
@@ -49,6 +50,39 @@ pub struct AudioStatus {
     pub muted: bool,
 }
 
+/// Bộ thu phát (Wi-Fi/Bluetooth) của máy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RadioStatus {
+    /// Máy không có, hoặc Windows không cho đọc.
+    #[default]
+    Missing,
+    Off,
+    On,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RadioKind {
+    Wifi,
+    Bluetooth,
+}
+
+/// Dữ liệu chỉ cần khi mở bảng điều khiển nhanh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuickStatus {
+    pub wifi: RadioStatus,
+    pub bluetooth: RadioStatus,
+    /// `None` khi màn hình không chỉnh sáng được bằng phần mềm (thường là màn hình rời).
+    pub brightness: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SystemMetrics {
+    pub cpu_pct: u8,
+    pub ram_pct: u8,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatusSnapshot {
     pub net: NetKind,
@@ -59,14 +93,21 @@ pub struct StatusSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     // Menu chuột phải vào ứng dụng
+    AppActivate(isize),
     AppToggleMinMax(isize),
     AppMaximize(isize),
     AppNewInstance(isize),
     AppClose(isize),
-    // Menu chuột phải vào thanh (hoặc nút `≡`)
+    /// Đóng mọi cửa sổ cùng nhóm với cửa sổ này.
+    AppCloseGroup(isize),
+    // Menu chuột phải vào thanh (hoặc nút `≡` trong bảng điều khiển nhanh)
     ToggleEdge,
+    ToggleClustered,
+    ToggleSysChip,
+    ToggleGroupWindows,
     CycleTheme,
     ToggleBorder,
+    ToggleMotion,
     ToggleSeconds,
     ToggleHideTaskbar,
     ToggleCustomStart,

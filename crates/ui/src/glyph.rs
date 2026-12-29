@@ -1,0 +1,38 @@
+//! Mã ký tự trong bộ icon hệ thống của Windows (`Segoe Fluent Icons` / `Segoe MDL2 Assets`).
+
+use taskbar_core::data::{AudioStatus, NetKind};
+
+pub const MENU: &str = "\u{E700}";
+pub const WIFI: &str = "\u{E701}";
+pub const BLUETOOTH: &str = "\u{E702}";
+pub const BRIGHTNESS: &str = "\u{E706}";
+pub const SLEEP: &str = "\u{E708}";
+pub const AIRPLANE: &str = "\u{E709}";
+pub const SETTINGS: &str = "\u{E713}";
+pub const SEARCH: &str = "\u{E721}";
+pub const LOCK: &str = "\u{E72E}";
+pub const CHECK: &str = "\u{E73E}";
+pub const CHEVRON: &str = "\u{E76C}";
+pub const ACCESSIBILITY: &str = "\u{E776}";
+pub const RESTART: &str = "\u{E777}";
+pub const POWER: &str = "\u{E7E8}";
+pub const BATTERY: &str = "\u{E83F}";
+pub const CAPTIONS: &str = "\u{ED1E}";
+
+pub fn network(net: NetKind) -> &'static str {
+    match net {
+        NetKind::Wifi => WIFI,
+        NetKind::Ethernet => "\u{E839}",
+        NetKind::Offline => "\u{F384}",
+    }
+}
+
+pub fn volume(audio: AudioStatus) -> &'static str {
+    match audio.level {
+        _ if audio.muted => "\u{E74F}",
+        0 => "\u{E992}",
+        1..=33 => "\u{E993}",
+        34..=66 => "\u{E994}",
+        _ => "\u{E995}",
+    }
+}

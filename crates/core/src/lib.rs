@@ -4,6 +4,7 @@ pub mod clock;
 pub mod color;
 pub mod config;
 pub mod data;
+pub mod groups;
 pub mod layout;
 pub mod start;
 pub mod state;

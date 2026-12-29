@@ -1,15 +1,18 @@
-//! Cửa sổ taskbar nổi bo góc **4 px**, **không viền**, nền **Translucent** (`HostBackdropBrush` + Gaussian Blur),
-//! tích hợp vạch chỉ báo chuyển động lò xo GPU, tooltip và menu chuột phải.
+//! Cửa sổ taskbar nổi dạng cụm kiểu Pilune (3 đảo 4 px tách nhau hoặc thanh liền),
+//! **không viền**, nền **Translucent** (`HostBackdropBrush` + Gaussian Blur),
+//! icon vector Direct2D, chip CPU/RAM live, chỉ báo lò xo GPU, Control Center và Start Menu.
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::rc::Rc;
 
+use taskbar_core::clock::LocalTime;
 use taskbar_core::color::{Color, Palette};
 use taskbar_core::config::{Config, Edge};
-use taskbar_core::data::{MenuAction, MenuItem, NetKind, StatusSnapshot, WindowEntry};
-use taskbar_core::layout::{BarLayout, HitTarget};
-use windows::Foundation::Numerics::Vector2;
+use taskbar_core::data::{MenuAction, MenuItem, NetKind, QuickStatus, StatusSnapshot, SystemMetrics};
+use taskbar_core::groups::AppGroup;
+use taskbar_core::layout::{APP_ICON, APP_SLOT_LABEL_MIN, BarLayout, HitTarget, RectF};
+use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::System::DispatcherQueueController;
 use windows::UI::Color as UiColor;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -22,7 +25,9 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, RGN_OR, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::System::WinRT::{
@@ -32,20 +37,24 @@ use windows::Win32::System::WinRT::{
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, TranslateMessage, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
+use crate::control::{ControlAction, ControlStyle, ControlWindow, Panel};
 use crate::glass::{self, GlassBrush};
+use crate::{glyph, icons};
 use crate::painter::{WarpPainter, draw_pic};
 use crate::popup::{PopupMenu, Tooltip};
 use crate::spring;
@@ -58,7 +67,7 @@ const TIMER_CLOCK: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
 const TIMER_REHIDE: usize = 4;
-const STATUS_INTERVAL_MS: u32 = 4_000;
+const STATUS_INTERVAL_MS: u32 = 2_000;
 const TOOLTIP_DELAY_MS: u32 = 420;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,10 +86,13 @@ pub struct BarView {
     pub palette: Palette,
     pub glass_active: bool,
     pub fullscreen: bool,
+    pub now: LocalTime,
     pub time: String,
     pub date: String,
-    pub apps: Vec<WindowEntry>,
+    pub apps: Vec<AppGroup>,
     pub status: StatusSnapshot,
+    pub metrics: SystemMetrics,
+    pub quick: QuickStatus,
     pub hover: Option<HitTarget>,
 }
 
@@ -91,11 +103,17 @@ pub enum BarEvent {
     DisplayChanged,
     Hover(Option<HitTarget>),
     Click(HitTarget),
+    /// Đang kéo nút chứa cửa sổ `hwnd` tới vị trí `to`.
+    Reorder {
+        hwnd: isize,
+        to: usize,
+    },
+    /// Đã thả nút, thứ tự mới cần được lưu.
+    ReorderDone,
     MiddleClick(HitTarget),
     RightClick {
         target: HitTarget,
         screen_x: i32,
-        screen_y: i32,
     },
     WheelAudio(i32),
     MenuPick(MenuAction),
@@ -103,8 +121,75 @@ pub enum BarEvent {
     Closing,
 }
 
+/// Nút ứng dụng đang được nhấn giữ; `moved` khi đã kéo đủ xa để thành thao tác sắp xếp.
+#[derive(Clone, Copy)]
+struct Drag {
+    hwnd: isize,
+    start_x: i32,
+    /// Khoảng cách (DIP) từ mép trái nút tới con trỏ lúc nhấn.
+    grab: f32,
+    x: i32,
+    moved: bool,
+}
+
+const DRAG_THRESHOLD: f32 = 5.0;
+const MK_LBUTTON: usize = 0x0001;
+
 type EventHandler = Box<dyn Fn(BarEvent) -> Option<u32>>;
 type RawHandler = Box<dyn Fn(u32, usize, isize) -> bool>;
+type RgnKey = (bool, i32, i32, i32, i32, i32, i32, i32);
+
+struct GlassIsland {
+    visual: SpriteVisual,
+    geom: CompositionRoundedRectangleGeometry,
+    clip: CompositionGeometricClip,
+}
+
+impl GlassIsland {
+    fn new(comp: &Compositor) -> windows::core::Result<Self> {
+        let visual = comp.CreateSpriteVisual()?;
+        let geom = comp.CreateRoundedRectangleGeometry()?;
+        let clip = comp.CreateGeometricClipWithGeometry(&geom)?;
+        visual.SetClip(&clip)?;
+        visual.SetIsVisible(false)?;
+        Ok(Self { visual, geom, clip })
+    }
+
+    fn set_rect(&self, rect: Option<RectF>, scale: f32, radius_px: f32) {
+        let Some(r) = rect else {
+            let _ = self.visual.SetIsVisible(false);
+            return;
+        };
+        let sz = Vector2 {
+            x: (r.w * scale).max(1.0),
+            y: (r.h * scale).max(1.0),
+        };
+        let _ = self.visual.SetOffset(Vector3 {
+            x: r.x * scale,
+            y: r.y * scale,
+            z: 0.0,
+        });
+        let _ = self.visual.SetSize(sz);
+        let _ = self.geom.SetSize(sz);
+        let _ = self.geom.SetCornerRadius(Vector2 {
+            x: radius_px.max(0.0),
+            y: radius_px.max(0.0),
+        });
+        let _ = self.visual.SetIsVisible(true);
+    }
+
+    fn close(&self) {
+        let _ = self
+            .visual
+            .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+        let _ = self
+            .visual
+            .SetClip(None::<&windows::UI::Composition::CompositionClip>);
+        let _ = self.clip.Close();
+        let _ = self.geom.Close();
+        let _ = self.visual.Close();
+    }
+}
 
 pub struct BarWindow {
     hwnd: HWND,
@@ -117,9 +202,7 @@ struct BarState {
     compositor: Compositor,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
-    clip_geom: CompositionRoundedRectangleGeometry,
-    clip: CompositionGeometricClip,
-    glass_visual: SpriteVisual,
+    islands: [GlassIsland; 3],
     content_visual: SpriteVisual,
     indicator_visual: SpriteVisual,
     brush: CompositionSurfaceBrush,
@@ -130,16 +213,21 @@ struct BarState {
     menu: RefCell<Option<PopupMenu>>,
     tooltip: RefCell<Option<Tooltip>>,
     start_menu: RefCell<Option<StartWindow>>,
+    control_center: RefCell<Option<ControlWindow>>,
     view: RefCell<BarView>,
     layout: RefCell<BarLayout>,
     placement: Cell<Placement>,
     phys_rect: Cell<(i32, i32, i32, i32)>,
     phys_size: Cell<(i32, i32)>,
+    last_rgn_key: Cell<Option<RgnKey>>,
     glass_applied: Cell<bool>,
     topmost_applied: Cell<bool>,
     tracking_mouse: Cell<bool>,
+    drag: Cell<Option<Drag>>,
     last_active_hwnd: Cell<Option<isize>>,
-    tip_target: Cell<Option<usize>>,
+    tip_target: Cell<Option<HitTarget>>,
+    /// Nút đang mở menu; bấm lại chính nút đó thì chỉ đóng menu.
+    menu_owner: Cell<Option<HitTarget>>,
     on_event: RefCell<EventHandler>,
     on_raw: RefCell<Option<RawHandler>>,
 }
@@ -194,31 +282,36 @@ impl BarWindow {
         let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
 
         let root = compositor.CreateContainerVisual()?;
-        let clip_geom = compositor.CreateRoundedRectangleGeometry()?;
-        let clip = compositor.CreateGeometricClipWithGeometry(&clip_geom)?;
-        root.SetClip(&clip)?;
         target.SetRoot(&root)?;
 
-        let glass_visual = compositor.CreateSpriteVisual()?;
+        let islands = [
+            GlassIsland::new(&compositor)?,
+            GlassIsland::new(&compositor)?,
+            GlassIsland::new(&compositor)?,
+        ];
         let content_visual = compositor.CreateSpriteVisual()?;
         let brush = compositor.CreateSurfaceBrush()?;
         brush.SetStretch(CompositionStretch::Fill)?;
         content_visual.SetBrush(&brush)?;
 
-        // Vạch chỉ báo ứng dụng đang mở: SpriteVisual độc lập trượt bằng lò xo GPU.
         let indicator_visual = compositor.CreateSpriteVisual()?;
         indicator_visual.SetOpacity(0.0)?;
 
         let kids = root.Children()?;
-        kids.InsertAtTop(&glass_visual)?;
+        for isl in &islands {
+            kids.InsertAtTop(&isl.visual)?;
+        }
         kids.InsertAtTop(&content_visual)?;
         kids.InsertAtTop(&indicator_visual)?;
 
         let initial_layout = BarLayout::compute(
             logical_w,
             initial.config.height,
-            &initial.apps,
+            initial.apps.len(),
+            initial.config.app_labels,
             initial.status,
+            initial.config.clustered,
+            initial.config.show_sys_chip,
         );
 
         let state = Rc::new(BarState {
@@ -226,9 +319,7 @@ impl BarWindow {
             compositor: compositor.clone(),
             _target: target,
             root,
-            clip_geom,
-            clip,
-            glass_visual,
+            islands,
             content_visual,
             indicator_visual,
             brush,
@@ -239,16 +330,20 @@ impl BarWindow {
             menu: RefCell::new(None),
             tooltip: RefCell::new(None),
             start_menu: RefCell::new(None),
+            control_center: RefCell::new(None),
             view: RefCell::new(initial),
             layout: RefCell::new(initial_layout),
             placement: Cell::new(placement),
             phys_rect: Cell::new((0, 0, 0, 0)),
             phys_size: Cell::new((0, 0)),
+            last_rgn_key: Cell::new(None),
             glass_applied: Cell::new(false),
             topmost_applied: Cell::new(true),
             tracking_mouse: Cell::new(false),
+            drag: Cell::new(None),
             last_active_hwnd: Cell::new(None),
             tip_target: Cell::new(None),
+            menu_owner: Cell::new(None),
             on_event: RefCell::new(Box::new(on_event)),
             on_raw: RefCell::new(None),
         });
@@ -271,7 +366,7 @@ impl BarWindow {
 
         state.apply_layout_and_paint(true)?;
 
-        // SAFETY: Hiện thanh không cướp focus và bật nhịp kiểm tra trạng thái nhẹ 4 giây/lần.
+        // SAFETY: Hiện thanh không cướp focus và bật nhịp đo trạng thái/CPU/RAM 2 giây/lần.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(Some(hwnd), TIMER_STATUS, STATUS_INTERVAL_MS, None);
@@ -304,10 +399,14 @@ impl BarWindow {
                 || (p.gap - view.config.gap).abs() > 0.01
                 || (p.apron - view.config.apron).abs() > 0.01
                 || (p.radius - view.config.radius).abs() > 0.01
+                || p.clustered != view.config.clustered
+                || p.show_sys_chip != view.config.show_sys_chip
         };
         self.state.placement.set(placement);
         *self.state.view.borrow_mut() = view;
-        self.state.apply_layout_and_paint(layout_changed)
+        self.state.apply_layout_and_paint(layout_changed)?;
+        self.state.refresh_control_if_open();
+        Ok(())
     }
 
     pub fn attach_start(
@@ -327,6 +426,18 @@ impl BarWindow {
         }
     }
 
+    pub fn attach_control(&self, on_action: impl Fn(ControlAction) + 'static) {
+        let st = &self.state;
+        if let Ok(win) = ControlWindow::new(
+            &st.compositor,
+            Rc::clone(&st.painter),
+            Rc::clone(&st.text),
+            on_action,
+        ) {
+            *st.control_center.borrow_mut() = Some(win);
+        }
+    }
+
     pub fn set_start_apps(&self, apps: Vec<taskbar_core::start::StartApp>) {
         if let Some(sm) = self.state.start_menu.borrow().as_ref() {
             sm.set_apps(apps);
@@ -339,6 +450,9 @@ impl BarWindow {
         if let Some(menu) = st.menu.borrow().as_ref() {
             menu.hide();
         }
+        if let Some(cc) = st.control_center.borrow().as_ref() {
+            cc.hide();
+        }
         let p = st.placement.get();
         let v = st.view.borrow();
         let scale = valid_scale(p.scale);
@@ -349,13 +463,12 @@ impl BarWindow {
         };
         if let Some(sm) = st.start_menu.borrow().as_ref() {
             sm.toggle(
-                bar_r.0,
                 anchor_y,
                 above,
                 (p.mon_x, p.mon_y, p.mon_w, p.mon_h),
                 StartStyle {
                     palette: v.palette,
-                    radius: v.config.radius,
+                    radius: v.config.radius * 2.0,
                     show_border: v.config.show_border,
                     glass_on: st.glass_applied.get(),
                     blur_sigma: v.config.glass_blur * scale,
@@ -366,25 +479,73 @@ impl BarWindow {
         }
     }
 
-    pub fn show_menu(&self, items: Vec<MenuItem>, screen_x: i32, screen_y: i32) {
+    pub fn toggle_control(&self, panel: Panel) {
         let st = &self.state;
         st.hide_tip();
+        if let Some(menu) = st.menu.borrow().as_ref() {
+            menu.hide();
+        }
         if let Some(sm) = st.start_menu.borrow().as_ref() {
             sm.hide();
         }
         let p = st.placement.get();
         let v = st.view.borrow();
         let scale = valid_scale(p.scale);
-        let anchor_y = match v.config.edge {
-            Edge::Top => st.phys_rect.get().1 + st.phys_rect.get().3 + 4,
-            Edge::Bottom => st.phys_rect.get().1 - 4,
+        let bar_r = st.phys_rect.get();
+        let (anchor_y, above) = match v.config.edge {
+            Edge::Top => (bar_r.1 + bar_r.3, false),
+            Edge::Bottom => (bar_r.1, true),
+        };
+        if let Some(cc) = st.control_center.borrow().as_ref() {
+            cc.toggle(
+                panel,
+                bar_r.0 + bar_r.2,
+                anchor_y,
+                above,
+                (p.mon_x, p.mon_y, p.mon_w, p.mon_h),
+                st.control_style(&v, scale),
+            );
+        }
+    }
+
+    /// Mở menu thẳng hàng với một nút trên thanh; bấm lại nút đó sẽ đóng menu.
+    pub fn show_menu_for(&self, target: HitTarget, items: Vec<MenuItem>) {
+        let st = &self.state;
+        if st.menu_owner.take() == Some(target) || items.is_empty() {
+            return;
+        }
+        let Some(rect) = target_rect(&st.layout.borrow(), target) else {
+            return;
+        };
+        let scale = valid_scale(st.placement.get().scale);
+        let x = st.phys_rect.get().0 + (rect.x * scale).round() as i32;
+        self.show_menu(items, x);
+        st.menu_owner.set(Some(target));
+    }
+
+    pub fn show_menu(&self, items: Vec<MenuItem>, screen_x: i32) {
+        let st = &self.state;
+        st.menu_owner.set(None);
+        st.hide_tip();
+        if let Some(sm) = st.start_menu.borrow().as_ref() {
+            sm.hide();
+        }
+        if let Some(cc) = st.control_center.borrow().as_ref() {
+            cc.hide();
+        }
+        let p = st.placement.get();
+        let v = st.view.borrow();
+        let scale = valid_scale(p.scale);
+        let (anchor_y, above) = match v.config.edge {
+            Edge::Top => (st.phys_rect.get().1 + st.phys_rect.get().3 + 6, false),
+            Edge::Bottom => (st.phys_rect.get().1 - 6, true),
         };
         if let Some(menu) = st.menu.borrow().as_ref() {
-            let _ = screen_y;
             menu.show(
                 items,
                 screen_x,
                 anchor_y,
+                above,
                 (p.mon_x, p.mon_y, p.mon_w, p.mon_h),
                 scale,
                 v.palette,
@@ -417,6 +578,7 @@ impl BarWindow {
 
 impl Drop for BarWindow {
     fn drop(&mut self) {
+        self.state.control_center.borrow_mut().take();
         self.state.start_menu.borrow_mut().take();
         self.state.menu.borrow_mut().take();
         self.state.tooltip.borrow_mut().take();
@@ -427,19 +589,14 @@ impl Drop for BarWindow {
         if let Some(s) = self.state.surface.borrow_mut().take() {
             let _ = s.Close();
         }
-        let _ = self
-            .state
-            .glass_visual
-            .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+        for isl in &self.state.islands {
+            isl.close();
+        }
         if let Some(g) = self.state.glass_brush.borrow_mut().take() {
             g.close();
         }
-        let _ = self.state.root.SetClip(None::<&windows::UI::Composition::CompositionClip>);
-        let _ = self.state.clip.Close();
-        let _ = self.state.clip_geom.Close();
         let _ = self.state.indicator_visual.Close();
         let _ = self.state.content_visual.Close();
-        let _ = self.state.glass_visual.Close();
         let _ = self.state.brush.Close();
         let _ = self.state.root.Close();
         self.state.painter.trim();
@@ -447,10 +604,52 @@ impl Drop for BarWindow {
 }
 
 impl BarState {
+    fn control_style(&self, v: &BarView, scale: f32) -> ControlStyle {
+        ControlStyle {
+            palette: v.palette,
+            show_border: v.config.show_border,
+            smooth_motion: v.config.smooth_motion,
+            radius: v.config.radius * 2.0,
+            glass_on: self.glass_applied.get(),
+            blur_sigma: v.config.glass_blur * scale,
+            scale,
+            now: v.now,
+            status: v.status,
+            quick: v.quick,
+        }
+    }
+
+    fn refresh_control_if_open(&self) {
+        if let Some(cc) = self.control_center.borrow().as_ref()
+            && cc.is_visible()
+        {
+            let v = self.view.borrow();
+            let scale = valid_scale(self.placement.get().scale);
+            cc.refresh(self.control_style(&v, scale));
+        }
+    }
+
     fn schedule_tick(&self, delay_ms: u32) {
         // SAFETY: Hẹn bộ đếm căn theo đầu giây tiếp theo.
         unsafe {
             let _ = SetTimer(Some(self.hwnd.get()), TIMER_CLOCK, delay_ms.max(16), None);
+        }
+    }
+
+    /// Đóng menu đang mở trước khi xử lý cú bấm; quên nút chủ nếu menu đã tự đóng từ trước.
+    fn close_menu(&self) {
+        let was_open = self.menu.borrow().as_ref().is_some_and(PopupMenu::is_visible);
+        if !was_open {
+            self.menu_owner.set(None);
+        } else if let Some(menu) = self.menu.borrow().as_ref() {
+            menu.hide();
+        }
+    }
+
+    /// Cú bấm không mở menu nào thì bỏ nút chủ cũ.
+    fn menu_owner_settled(&self) {
+        if !self.menu.borrow().as_ref().is_some_and(PopupMenu::is_visible) {
+            self.menu_owner.set(None);
         }
     }
 
@@ -466,12 +665,12 @@ impl BarState {
     }
 
     fn show_tip_if_pending(&self) {
-        let Some(idx) = self.tip_target.get() else {
+        let Some(target) = self.tip_target.get() else {
             return;
         };
         let view = self.view.borrow();
         let layout = self.layout.borrow();
-        let (Some(app), Some(rect)) = (view.apps.get(idx), layout.apps.get(idx)) else {
+        let (Some(label), Some(rect)) = (tip_text(&view, target), target_rect(&layout, target)) else {
             return;
         };
         let p = self.placement.get();
@@ -484,7 +683,7 @@ impl BarState {
         };
         if let Some(tip) = self.tooltip.borrow().as_ref() {
             tip.show(
-                &app.title,
+                &label,
                 center_x,
                 anchor_y,
                 above,
@@ -509,16 +708,20 @@ impl BarState {
             if need_new
                 && let Ok(gb) = GlassBrush::create(&self.compositor, blur_sigma)
             {
-                let _ = self.glass_visual.SetBrush(&gb.brush);
+                for isl in &self.islands {
+                    let _ = isl.visual.SetBrush(&gb.brush);
+                }
                 if let Some(old) = self.glass_brush.borrow_mut().replace(gb) {
                     old.close();
                 }
             }
         } else {
             let _ = glass::set_window_backdrop(self.hwnd.get(), false);
-            let _ = self
-                .glass_visual
-                .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+            for isl in &self.islands {
+                let _ = isl
+                    .visual
+                    .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+            }
             if let Some(old) = self.glass_brush.borrow_mut().take() {
                 old.close();
             }
@@ -552,12 +755,13 @@ impl BarState {
     }
 
     fn sync_indicator(&self, layout: &BarLayout, view: &BarView, scale: f32) {
+        // Nhóm đang focus nằm trong phần tràn thì vạch chỉ báo đậu ở nút `+N`.
         let active = view
             .apps
             .iter()
             .enumerate()
-            .find(|(_, a)| a.active)
-            .and_then(|(i, a)| layout.apps.get(i).map(|r| (a.hwnd, *r)));
+            .find(|(_, g)| g.is_active())
+            .and_then(|(i, g)| layout.apps.get(i).copied().or(layout.overflow).map(|r| (g.main().hwnd, r)));
         let Some((hwnd, rect)) = active else {
             let _ = self.indicator_visual.SetOpacity(0.0);
             self.last_active_hwnd.set(None);
@@ -578,7 +782,7 @@ impl BarState {
         let ind_y = (rect.y + rect.h) * scale - ind_h - scale;
 
         if self.last_active_hwnd.get().is_none() {
-            let _ = self.indicator_visual.SetOffset(windows::Foundation::Numerics::Vector3 {
+            let _ = self.indicator_visual.SetOffset(Vector3 {
                 x: ind_x,
                 y: ind_y,
                 z: 0.0,
@@ -630,21 +834,14 @@ impl BarState {
                     SWP_NOACTIVATE,
                 );
             }
-            apply_round_region(self.hwnd.get(), phys_w, phys_h, radius_px.round() as i32);
             self.phys_rect.set(rect);
             let sz = Vector2 {
                 x: phys_w as f32,
                 y: phys_h as f32,
             };
             self.root.SetSize(sz)?;
-            self.clip_geom.SetSize(sz)?;
-            self.glass_visual.SetSize(sz)?;
             self.content_visual.SetSize(sz)?;
         }
-        self.clip_geom.SetCornerRadius(Vector2 {
-            x: radius_px.max(0.0),
-            y: radius_px.max(0.0),
-        })?;
 
         if size_changed || self.surface.borrow().is_none() {
             let new_surface = self.painter.create_surface(phys_w, phys_h)?;
@@ -655,12 +852,66 @@ impl BarState {
             self.phys_size.set((phys_w, phys_h));
         }
 
-        let layout = BarLayout::compute(logical_w, view.config.height, &view.apps, view.status);
-        self.sync_indicator(&layout, &view, scale);
+        let layout = BarLayout::compute(
+            logical_w,
+            view.config.height,
+            view.apps.len(),
+            view.config.app_labels,
+            view.status,
+            view.config.clustered,
+            view.config.show_sys_chip,
+        );
+
+        // Cập nhật 3 đảo kính mờ + vùng cắt cửa sổ click-through ở khe giữa các cụm.
+        let glass_on = self.glass_applied.get();
+        if view.config.clustered {
+            self.islands[0].set_rect(glass_on.then_some(layout.left_cluster).flatten(), scale, radius_px);
+            self.islands[1].set_rect(
+                glass_on.then_some(layout.center_cluster),
+                scale,
+                radius_px,
+            );
+            self.islands[2].set_rect(glass_on.then_some(layout.right_cluster), scale, radius_px);
+        } else {
+            let full = RectF {
+                x: 0.0,
+                y: 0.0,
+                w: logical_w,
+                h: view.config.height,
+            };
+            self.islands[0].set_rect(glass_on.then_some(full), scale, radius_px);
+            self.islands[1].set_rect(None, scale, radius_px);
+            self.islands[2].set_rect(None, scale, radius_px);
+        }
+
+        let rgn_key = (
+            view.config.clustered,
+            phys_w,
+            phys_h,
+            radius_px.round() as i32,
+            layout.left_cluster.map_or(0, |r| (r.w * scale).round() as i32),
+            (layout.center_cluster.x * scale).round() as i32,
+            (layout.center_cluster.w * scale).round() as i32,
+            (layout.right_cluster.x * scale).round() as i32,
+        );
+        if self.last_rgn_key.get() != Some(rgn_key) {
+            apply_bar_region(self.hwnd.get(), &layout, phys_w, phys_h, scale, radius_px.round() as i32);
+            self.last_rgn_key.set(Some(rgn_key));
+        }
+
+        // Nút đang kéo được vẽ theo con trỏ; vùng bấm vẫn theo vị trí thật.
+        let mut shown = layout.clone();
+        let lifted = self.drag.get().filter(|d| d.moved).and_then(|d| {
+            let i = view.apps.iter().position(|g| g.contains(d.hwnd)).filter(|&i| i < shown.apps.len())?;
+            let (first, last) = (shown.apps[0].x, shown.apps[shown.apps.len() - 1].x);
+            shown.apps[i].x = (d.x as f32 / scale - d.grab).clamp(first, last);
+            Some(i)
+        });
+        self.sync_indicator(&shown, &view, scale);
 
         if let Some(surface) = self.surface.borrow().as_ref() {
             self.painter.repaint(surface, scale, |rt| {
-                draw_bar(rt, &self.text, &view, &layout, scale);
+                draw_bar(rt, &self.text, &view, &shown, lifted, scale);
             })?;
         }
         *self.layout.borrow_mut() = layout;
@@ -672,6 +923,66 @@ impl BarState {
         self.layout
             .borrow()
             .hit_test(x_px as f32 / scale, y_px as f32 / scale)
+    }
+
+    fn begin_drag(&self, x: i32, y: i32) {
+        let HitTarget::App(i) = self.hit(x, y) else {
+            return;
+        };
+        let scale = valid_scale(self.placement.get().scale);
+        let left = self.layout.borrow().apps.get(i).map(|r| r.x);
+        let hwnd = self.view.borrow().apps.get(i).map(|g| g.main().hwnd);
+        if let (Some(left), Some(hwnd)) = (left, hwnd) {
+            let grab = x as f32 / scale - left;
+            self.drag.set(Some(Drag { hwnd, start_x: x, grab, x, moved: false }));
+            // SAFETY: Giữ chuột để theo dõi tiếp khi con trỏ trượt ra ngoài thanh.
+            unsafe { SetCapture(self.hwnd.get()) };
+        }
+    }
+
+    /// Trả về `true` khi đang kéo nút, tức là không xử lý hover.
+    fn drag_to(&self, x: i32) -> bool {
+        let Some(mut d) = self.drag.get() else {
+            return false;
+        };
+        let scale = valid_scale(self.placement.get().scale);
+        d.moved |= (x - d.start_x).abs() as f32 >= DRAG_THRESHOLD * scale;
+        d.x = x;
+        self.drag.set(Some(d));
+        if !d.moved {
+            return false;
+        }
+        self.hide_tip();
+        let nearest = {
+            let layout = self.layout.borrow();
+            let left = x as f32 / scale - d.grab;
+            let gap = |r: &RectF| (r.x - left).abs();
+            (0..layout.apps.len()).min_by(|&a, &b| gap(&layout.apps[a]).total_cmp(&gap(&layout.apps[b])))
+        };
+        let current = self.view.borrow().apps.iter().position(|g| g.contains(d.hwnd));
+        match nearest {
+            Some(to) if current.is_some_and(|c| c != to) => self.dispatch(BarEvent::Reorder { hwnd: d.hwnd, to }),
+            _ => {
+                let _ = self.apply_layout_and_paint(false);
+            }
+        }
+        true
+    }
+
+    /// Kết thúc nhấn giữ. Trả về `true` nếu đó là một lần kéo, không phải bấm.
+    fn end_drag(&self) -> bool {
+        let Some(d) = self.drag.take() else {
+            return false;
+        };
+        // SAFETY: Nhả quyền giữ chuột đã xin trong `begin_drag`.
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if d.moved {
+            let _ = self.apply_layout_and_paint(false);
+            self.dispatch(BarEvent::ReorderDone);
+        }
+        d.moved
     }
 
     fn dispatch(&self, event: BarEvent) {
@@ -702,16 +1013,56 @@ fn compute_rect(p: Placement, cfg: &Config) -> (i32, i32, i32, i32, f32) {
     (x, y, phys_w, phys_h, logical_w)
 }
 
-fn apply_round_region(hwnd: HWND, phys_w: i32, phys_h: i32, radius_px: i32) {
-    // SAFETY: Khi `SetWindowRgn` thành công, Windows sở hữu `rgn`.
+fn apply_bar_region(
+    hwnd: HWND,
+    layout: &BarLayout,
+    phys_w: i32,
+    phys_h: i32,
+    scale: f32,
+    radius_px: i32,
+) {
+    // SAFETY: Tạo vùng gộp các đảo bo 4 px (hoặc cả thanh) rồi chuyển quyền sở hữu cho Windows qua `SetWindowRgn`.
     unsafe {
-        let rgn = if radius_px > 0 {
-            CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
-        } else {
-            CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
+        if !layout.clustered {
+            let rgn = if radius_px > 0 {
+                CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
+            } else {
+                CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
+            };
+            if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+                let _ = DeleteObject(rgn.into());
+            }
+            return;
+        }
+        let make = |r: RectF| {
+            let x0 = (r.x * scale).round() as i32;
+            let y0 = (r.y * scale).round() as i32;
+            let x1 = ((r.x + r.w) * scale).round() as i32 + 1;
+            let y1 = ((r.y + r.h) * scale).round() as i32 + 1;
+            if radius_px > 0 {
+                CreateRoundRectRgn(x0, y0, x1, y1, radius_px * 2, radius_px * 2)
+            } else {
+                CreateRectRgn(x0, y0, x1, y1)
+            }
         };
-        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
-            let _ = DeleteObject(rgn.into());
+        let combined = make(layout.center_cluster);
+        if combined.is_invalid() {
+            return;
+        }
+        if let Some(c) = layout.left_cluster {
+            let cr = make(c);
+            if !cr.is_invalid() {
+                let _ = CombineRgn(Some(combined), Some(combined), Some(cr), RGN_OR);
+                let _ = DeleteObject(cr.into());
+            }
+        }
+        let rr = make(layout.right_cluster);
+        if !rr.is_invalid() {
+            let _ = CombineRgn(Some(combined), Some(combined), Some(rr), RGN_OR);
+            let _ = DeleteObject(rr.into());
+        }
+        if SetWindowRgn(hwnd, Some(combined), false) == 0 {
+            let _ = DeleteObject(combined.into());
         }
     }
 }
@@ -748,283 +1099,173 @@ fn draw_bar(
     text: &TextEngine,
     view: &BarView,
     layout: &BarLayout,
+    lifted: Option<usize>,
     scale: f32,
 ) {
-    let w = layout.width;
     let h = layout.height;
     let pal = view.palette;
     let rad = view.config.radius;
     let b = 1.0 / valid_scale(scale);
 
-    let (Some(bg_b), Some(hov_b), Some(act_b), Some(div_b), Some(acc_b), Some(txt_b), Some(mut_b)) = (
+    let (Some(bg_b), Some(hov_b), Some(act_b), Some(acc_b), Some(txt_b), Some(mut_b), Some(dark_b)) = (
         solid(rt, pal.background),
         solid(rt, pal.hover),
         solid(rt, pal.active_bg),
-        solid(rt, pal.divider),
         solid(rt, pal.accent),
         solid(rt, pal.text),
         solid(rt, pal.muted),
+        solid(rt, Color::rgb(0x0E1116)),
     ) else {
         return;
     };
 
     // SAFETY: Mọi brush, rect và layout hợp lệ trong phiên `BeginDraw`.
     unsafe {
-        // 1. Nền Translucent / Solid / Wallpaper bo góc 4 px, mặc định không viền.
-        let bar_rr = rrect(0.0, 0.0, w, h, rad);
-        rt.FillRoundedRectangle(&bar_rr, &bg_b);
-        if view.config.show_border
-            && let Some(border_b) = solid(rt, pal.border)
-        {
-            rt.DrawRoundedRectangle(&rrect(b * 0.5, b * 0.5, w - b, h - b, rad), &border_b, b, None);
+        let border_b = if view.config.show_border {
+            solid(rt, pal.border)
+        } else {
+            None
+        };
+        let draw_island = |r: RectF| {
+            rt.FillRoundedRectangle(&rrect(r.x, r.y, r.w, r.h, rad), &bg_b);
+            if let Some(bb) = border_b.as_ref() {
+                rt.DrawRoundedRectangle(&rrect(r.x + b * 0.5, r.y + b * 0.5, r.w - b, r.h - b, rad), bb, b, None);
+            }
+        };
+
+        // 1. Nền 3 đảo nổi (hoặc thanh liền) — giữ đúng theme Translucent #0e1116, bo góc 4 px, mặc định không viền.
+        if layout.clustered {
+            if let Some(c) = layout.left_cluster {
+                draw_island(c);
+            }
+            draw_island(layout.center_cluster);
+            draw_island(layout.right_cluster);
+        } else {
+            draw_island(RectF {
+                x: 0.0,
+                y: 0.0,
+                w: layout.width,
+                h,
+            });
         }
 
-        // 2. Nút Start (4 ô vuông kiểu Windows 11).
+        // 2. Nút Start (icon vector 4 ô vuông accent).
         if view.hover == Some(HitTarget::Start) {
             rt.FillRoundedRectangle(&rrect(layout.start.x, layout.start.y, layout.start.w, layout.start.h, rad), &hov_b);
         }
-        let scx = layout.start.x + layout.start.w * 0.5;
-        let scy = layout.start.y + layout.start.h * 0.5;
-        let tile = 6.5;
-        let tgap = 2.0;
-        let x0 = scx - tile - tgap * 0.5;
-        let y0 = scy - tile - tgap * 0.5;
-        for (dx, dy) in [(0.0, 0.0), (tile + tgap, 0.0), (0.0, tile + tgap), (tile + tgap, tile + tgap)] {
-            rt.FillRoundedRectangle(&rrect(x0 + dx, y0 + dy, tile, tile, 1.0), &acc_b);
-        }
-
-        // Vạch ngăn sau Start.
-        let sep_x = layout.start.x + layout.start.w + 4.0;
-        rt.FillRectangle(
-            &D2D_RECT_F {
-                left: sep_x,
-                top: 10.0,
-                right: sep_x + b,
-                bottom: h - 10.0,
-            },
-            &div_b,
+        icons::draw_start(
+            rt,
+            layout.start.x + layout.start.w * 0.5,
+            layout.start.y + layout.start.h * 0.5,
+            20.0,
+            &acc_b,
         );
 
-        // 3. Hàng ứng dụng đang mở.
-        for (i, r) in layout.apps.iter().enumerate() {
-            let Some(app) = view.apps.get(i) else {
-                break;
+        // 3. Chip CPU / RAM live (bấm mở Task Manager).
+        if let Some(sr) = layout.sys_chip {
+            if view.hover == Some(HitTarget::SysChip) {
+                rt.FillRoundedRectangle(&rrect(sr.x, sr.y, sr.w, sr.h, rad), &hov_b);
+            }
+            let stat = |x: f32, name: &str, pct: u8| {
+                let cells = [(name, x, 26.0, &mut_b), (&*format!("{pct}%"), x + 27.0, 32.0, &txt_b)];
+                for (label, cx, cw, fg) in cells {
+                    if let Ok(tl) = text.layout(label, &text.status_fmt, cw, sr.h, true) {
+                        let at = Vector2 { x: cx, y: sr.y };
+                        rt.DrawTextLayout(at, &tl, fg, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                    }
+                }
             };
-            let hovered = view.hover == Some(HitTarget::App(i));
-            if app.active {
+            stat(sr.x + 8.0, "CPU", view.metrics.cpu_pct);
+            stat(sr.x + 70.0, "RAM", view.metrics.ram_pct);
+        }
+
+        // 4. Dock ứng dụng đang mở: icon kèm tên khi đủ chỗ, số cửa sổ khi nhóm có nhiều hơn một.
+        let mut slots: Vec<_> = layout.apps.iter().zip(&view.apps).enumerate().collect();
+        // Nút đang kéo nằm trên các nút khác.
+        slots.sort_by_key(|&(i, _)| Some(i) == lifted);
+        for (i, (r, group)) in slots {
+            let app = group.main();
+            let active = group.is_active();
+            let hovered = lifted.map_or(view.hover == Some(HitTarget::App(i)), |l| l == i);
+            if active {
                 rt.FillRoundedRectangle(&rrect(r.x, r.y, r.w, r.h, rad), &act_b);
             } else if hovered {
                 rt.FillRoundedRectangle(&rrect(r.x, r.y, r.w, r.h, rad), &hov_b);
             }
-            let alpha = if app.minimized { 0.58 } else { 1.0 };
-            let icon_sz = 18.0;
-            let ix = r.x + 8.0;
+            let labeled = r.w >= APP_SLOT_LABEL_MIN;
+            let icon_sz = APP_ICON;
+            let ix = if labeled { r.x + 9.0 } else { r.x + (r.w - icon_sz) * 0.5 };
             let iy = r.y + (r.h - icon_sz) * 0.5;
             if let Some(pic) = &app.icon {
-                draw_pic(rt, pic, ix, iy, icon_sz, icon_sz, alpha);
+                draw_pic(rt, pic, ix, iy, icon_sz, icon_sz, 1.0);
             } else {
-                rt.FillRoundedRectangle(&rrect(ix + 2.0, iy + 2.0, icon_sz - 4.0, icon_sz - 4.0, 2.0), &mut_b);
+                icons::draw_app_fallback(rt, ix + icon_sz * 0.5, iy + icon_sz * 0.5, icon_sz - 3.0, &mut_b);
             }
-            if r.w >= 72.0 {
-                let tx = ix + icon_sz + 7.0;
-                let tw = (r.x + r.w - tx - 8.0).max(8.0);
-                let fg = if app.active {
-                    &txt_b
+
+            let count = group.windows.len();
+            let badge_h = if labeled { 16.0 } else { 13.0 };
+            let badge_w = if count > 9 { badge_h + 5.0 } else { badge_h };
+            if count > 1 {
+                let (bx, by, fill, fg) = if labeled {
+                    (r.x + r.w - badge_w - 7.0, r.y + (r.h - badge_h) * 0.5, &act_b, &txt_b)
                 } else {
-                    &mut_b
+                    (r.x + r.w - badge_w - 1.0, r.y, &acc_b, &dark_b)
                 };
-                if let Ok(tl) = text.layout(&app.title, &text.app_fmt, tw, r.h, false) {
-                    rt.DrawTextLayout(
-                        Vector2 { x: tx, y: r.y - 0.5 },
-                        &tl,
-                        fg,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                    );
+                rt.FillRoundedRectangle(&rrect(bx, by, badge_w, badge_h, rad.min(badge_h * 0.5)), fill);
+                if let Ok(tl) = text.layout(&count.to_string(), &text.small_fmt, badge_w, badge_h, true) {
+                    let at = Vector2 { x: bx, y: by };
+                    rt.DrawTextLayout(at, &tl, fg, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            }
+
+            if labeled {
+                let tx = ix + icon_sz + 8.0;
+                let end = r.x + r.w - if count > 1 { badge_w + 13.0 } else { 9.0 };
+                let fg = if active || hovered { &txt_b } else { &mut_b };
+                if let Ok(tl) = text.layout(&app.title, &text.app_fmt, (end - tx).max(8.0), r.h, false) {
+                    let at = Vector2 { x: tx, y: r.y - 0.5 };
+                    rt.DrawTextLayout(at, &tl, fg, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
                 }
             }
         }
 
-        // 4. Vạch ngăn trước khay trạng thái.
-        let rsep_x = layout.net.x - 5.0;
-        rt.FillRectangle(
-            &D2D_RECT_F {
-                left: rsep_x,
-                top: 10.0,
-                right: rsep_x + b,
-                bottom: h - 10.0,
-            },
-            &div_b,
-        );
-
-        // 5. Biểu tượng Mạng.
-        let ncx = layout.net.x + layout.net.w * 0.5;
-        let ncy = layout.net.y + layout.net.h * 0.5;
-        match view.status.net {
-            NetKind::Ethernet => {
-                rt.DrawRoundedRectangle(&rrect(ncx - 6.0, ncy - 5.0, 12.0, 8.0, 1.5), &txt_b, 1.3, None);
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: ncx - 3.0,
-                        top: ncy + 4.0,
-                        right: ncx + 3.0,
-                        bottom: ncy + 5.5,
-                    },
-                    &txt_b,
-                );
+        // Nút `+N` gom các ứng dụng không đủ chỗ hiển thị.
+        if let Some(r) = layout.overflow {
+            let hidden = view.apps.len() - layout.apps.len();
+            if matches!(view.hover, Some(HitTarget::Overflow(_))) {
+                rt.FillRoundedRectangle(&rrect(r.x, r.y, r.w, r.h, rad), &hov_b);
             }
-            NetKind::Wifi => {
-                for (half, dy) in [(6.0, -3.5), (3.6, 0.0)] {
-                    rt.FillRectangle(
-                        &D2D_RECT_F {
-                            left: ncx - half,
-                            top: ncy + dy,
-                            right: ncx + half,
-                            bottom: ncy + dy + 1.6,
-                        },
-                        &txt_b,
-                    );
-                }
-                rt.FillRectangle(
-                    &D2D_RECT_F {
-                        left: ncx - 1.4,
-                        top: ncy + 3.5,
-                        right: ncx + 1.4,
-                        bottom: ncy + 6.3,
-                    },
-                    &acc_b,
-                );
-            }
-            NetKind::Offline => {
-                rt.DrawLine(
-                    Vector2 { x: ncx - 5.0, y: ncy - 5.0 },
-                    Vector2 { x: ncx + 5.0, y: ncy + 5.0 },
-                    &mut_b,
-                    1.4,
-                    None,
-                );
-                rt.DrawLine(
-                    Vector2 { x: ncx + 5.0, y: ncy - 5.0 },
-                    Vector2 { x: ncx - 5.0, y: ncy + 5.0 },
-                    &mut_b,
-                    1.4,
-                    None,
-                );
+            if let Ok(tl) = text.layout(&format!("+{hidden}"), &text.clock_fmt, r.w, r.h, true) {
+                let at = Vector2 { x: r.x, y: r.y };
+                rt.DrawTextLayout(at, &tl, &txt_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
             }
         }
 
-        // 6. Âm lượng (click tắt/mở tiếng, lăn chuột ±2%).
-        if view.hover == Some(HitTarget::Audio) {
-            rt.FillRoundedRectangle(&rrect(layout.audio.x, layout.audio.y, layout.audio.w, layout.audio.h, rad), &hov_b);
+        // 5. Mạng + Âm lượng + Pin là một nút, mở bảng điều khiển nhanh (lăn chuột chỉnh âm lượng).
+        let quick = layout.quick();
+        if matches!(view.hover, Some(HitTarget::Net | HitTarget::Audio | HitTarget::Battery)) {
+            rt.FillRoundedRectangle(&rrect(quick.x, quick.y, quick.w, quick.h, rad), &hov_b);
         }
-        let a = view.status.audio;
-        let ax = layout.audio.x + 8.0;
-        let acy = layout.audio.y + layout.audio.h * 0.5;
-        let spk_b = if a.muted || a.level == 0 { &mut_b } else { &txt_b };
-        rt.FillRectangle(
-            &D2D_RECT_F {
-                left: ax,
-                top: acy - 3.5,
-                right: ax + 4.5,
-                bottom: acy + 3.5,
-            },
-            spk_b,
-        );
-        rt.FillRectangle(
-            &D2D_RECT_F {
-                left: ax + 4.5,
-                top: acy - 5.5,
-                right: ax + 6.5,
-                bottom: acy + 5.5,
-            },
-            spk_b,
-        );
-        let vol_label = if a.muted {
-            "×".to_string()
-        } else {
-            format!("{}%", a.level)
-        };
-        if let Ok(vl) = text.layout(&vol_label, &text.status_fmt, layout.audio.w - 19.0, layout.audio.h, true) {
-            rt.DrawTextLayout(
-                Vector2 {
-                    x: ax + 11.0,
-                    y: layout.audio.y,
-                },
-                &vl,
-                spk_b,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
-
-        // 7. Pin (chỉ hiện trên laptop có pin).
+        let cell = |r: RectF| (r.x, r.y, r.w, r.h);
+        text.draw(rt, glyph::network(view.status.net), &text.icon_fmt, cell(layout.net), &txt_b);
+        text.draw(rt, glyph::volume(view.status.audio), &text.icon_fmt, cell(layout.audio), &txt_b);
         if let (Some(br), Some(bat)) = (layout.battery, view.status.battery) {
-            let bx = br.x + 6.0;
-            let bcy = br.y + br.h * 0.5;
-            rt.DrawRoundedRectangle(&rrect(bx, bcy - 4.5, 13.0, 9.0, 1.5), &txt_b, 1.1, None);
-            let fill_w = (9.0 * f32::from(bat.percent) / 100.0).max(1.0);
-            let bat_b = if bat.charging { &acc_b } else { &txt_b };
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: bx + 2.0,
-                    top: bcy - 2.5,
-                    right: bx + 2.0 + fill_w,
-                    bottom: bcy + 2.5,
-                },
-                bat_b,
-            );
-            let lbl = format!("{}%", bat.percent);
-            if let Ok(bl) = text.layout(&lbl, &text.status_fmt, br.w - 22.0, br.h, true) {
-                rt.DrawTextLayout(
-                    Vector2 { x: bx + 16.0, y: br.y },
-                    &bl,
-                    &mut_b,
-                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                );
-            }
+            let accent = d2d_color(pal.accent);
+            icons::draw_battery(rt, br.x + 11.0, br.y + br.h * 0.5, 14.5, bat, accent, &txt_b);
+            let label = format!("{}%", bat.percent);
+            text.draw(rt, &label, &text.status_fmt, (br.x + 22.0, br.y, br.w - 22.0, br.h), &txt_b);
         }
 
-        // 8. Ngày & Đồng hồ `tnum`.
-        if let Ok(dl) = text.layout(&view.date, &text.date_fmt, layout.date.w, layout.date.h, true) {
-            rt.DrawTextLayout(
-                Vector2 {
-                    x: layout.date.x,
-                    y: layout.date.y,
-                },
-                &dl,
-                &mut_b,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
+        // 6. Đồng hồ hai dòng, bấm mở lịch.
+        let clock = layout.clock;
+        if view.hover == Some(HitTarget::Clock) {
+            rt.FillRoundedRectangle(&rrect(clock.x, clock.y, clock.w, clock.h, rad), &hov_b);
         }
-        if let Ok(cl) = text.layout(&view.time, &text.clock_fmt, layout.clock.w, layout.clock.h, true) {
-            rt.DrawTextLayout(
-                Vector2 {
-                    x: layout.clock.x,
-                    y: layout.clock.y,
-                },
-                &cl,
-                &txt_b,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            );
-        }
+        let mid = clock.y + clock.h * 0.5;
+        text.draw(rt, &view.time, &text.clock_fmt, (clock.x, mid - 15.0, clock.w, 16.0), &txt_b);
+        text.draw(rt, &view.date, &text.small_fmt, (clock.x, mid, clock.w, 14.0), &mut_b);
 
-        // 9. Nút menu `≡`.
-        if view.hover == Some(HitTarget::Menu) {
-            rt.FillRoundedRectangle(&rrect(layout.menu.x, layout.menu.y, layout.menu.w, layout.menu.h, rad), &hov_b);
-        }
-        let mcx = layout.menu.x + layout.menu.w * 0.5;
-        let mcy = layout.menu.y + layout.menu.h * 0.5;
-        for dy in [-4.0, 0.0, 4.0] {
-            rt.FillRectangle(
-                &D2D_RECT_F {
-                    left: mcx - 6.0,
-                    top: mcy + dy - 0.6,
-                    right: mcx + 6.0,
-                    bottom: mcy + dy + 0.6,
-                },
-                &mut_b,
-            );
-        }
-
-        // 10. Dải "Hiện desktop" ở mép phải.
+        // 7. Dải "Hiện desktop" ở mép phải.
         if view.hover == Some(HitTarget::ShowDesktop) {
             rt.FillRoundedRectangle(
                 &rrect(layout.show_desktop.x, layout.show_desktop.y, layout.show_desktop.w, layout.show_desktop.h, rad),
@@ -1032,6 +1273,58 @@ fn draw_bar(
             );
         }
     }
+}
+
+fn target_rect(layout: &BarLayout, target: HitTarget) -> Option<RectF> {
+    match target {
+        HitTarget::Start => Some(layout.start),
+        HitTarget::SysChip => layout.sys_chip,
+        HitTarget::App(i) => layout.apps.get(i).copied(),
+        HitTarget::Overflow(_) => layout.overflow,
+        HitTarget::Net => Some(layout.net),
+        HitTarget::Audio => Some(layout.audio),
+        HitTarget::Battery => layout.battery,
+        HitTarget::Clock => Some(layout.clock),
+        HitTarget::ShowDesktop => Some(layout.show_desktop),
+        HitTarget::Empty => None,
+    }
+}
+
+fn tip_text(view: &BarView, target: HitTarget) -> Option<String> {
+    let m = view.metrics;
+    Some(match target {
+        HitTarget::App(i) => {
+            let group = view.apps.get(i)?;
+            let title = &group.main().title;
+            match group.windows.len() {
+                1 => title.clone(),
+                n => format!("{n} cửa sổ · {title}"),
+            }
+        }
+        HitTarget::Overflow(first) => format!("{} ứng dụng khác", view.apps.len().checked_sub(first)?),
+        HitTarget::Start => "Start".into(),
+        HitTarget::SysChip => format!(
+            "CPU {}% · RAM {:.1}/{:.1} GB · Mở Task Manager",
+            m.cpu_pct, m.ram_used_gb, m.ram_total_gb
+        ),
+        HitTarget::Net => match view.status.net {
+            NetKind::Wifi => "Wi-Fi đã kết nối".into(),
+            NetKind::Ethernet => "Mạng dây đã kết nối".into(),
+            NetKind::Offline => "Không có mạng".into(),
+        },
+        HitTarget::Audio => {
+            let audio = view.status.audio;
+            let level = if audio.muted { "đang tắt".into() } else { format!("{}%", audio.level) };
+            format!("Âm lượng {level} · Lăn để chỉnh, bấm giữa để tắt/mở")
+        }
+        HitTarget::Battery => {
+            let bat = view.status.battery?;
+            format!("Pin {}%{}", bat.percent, if bat.charging { " · Đang sạc" } else { "" })
+        }
+        HitTarget::Clock => view.now.format_full_date(),
+        HitTarget::ShowDesktop => "Hiện desktop".into(),
+        HitTarget::Empty => return None,
+    })
 }
 
 fn register_class() -> windows::core::Result<HINSTANCE> {
@@ -1125,16 +1418,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            if wparam.0 & MK_LBUTTON == 0 {
+                state.end_drag();
+            } else if state.drag_to(x) {
+                return LRESULT(0);
+            }
             let hit = state.hit(x, y);
-            let want_tip = match hit {
-                HitTarget::App(i) => Some(i),
-                _ => None,
-            };
+            let menu_open = state.menu.borrow().as_ref().is_some_and(PopupMenu::is_visible);
+            let want_tip = (hit != HitTarget::Empty && !menu_open).then_some(hit);
             if want_tip != state.tip_target.get() {
                 state.hide_tip();
-                if let Some(idx) = want_tip {
-                    state.tip_target.set(Some(idx));
-                    // SAFETY: Hẹn tooltip sau 420 ms đứng yên trên icon app.
+                if want_tip.is_some() {
+                    state.tip_target.set(want_tip);
+                    // SAFETY: Hẹn tooltip sau 420 ms đứng yên trên một nút.
                     unsafe {
                         let _ = SetTimer(Some(hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
                     }
@@ -1160,11 +1456,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(1)
         }
-        WM_LBUTTONUP => {
-            state.hide_tip();
+        WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.begin_drag(x, y);
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            state.end_drag();
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            state.hide_tip();
+            if state.end_drag() {
+                return LRESULT(0);
+            }
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.close_menu();
             state.dispatch(BarEvent::Click(state.hit(x, y)));
+            state.menu_owner_settled();
             LRESULT(0)
         }
         WM_MBUTTONUP => {
@@ -1182,7 +1493,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.dispatch(BarEvent::RightClick {
                 target: state.hit(x, y),
                 screen_x: bar_r.0 + x,
-                screen_y: bar_r.1 + y,
             });
             LRESULT(0)
         }

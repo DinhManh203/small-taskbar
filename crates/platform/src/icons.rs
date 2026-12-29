@@ -10,12 +10,19 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
-use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW};
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
+    SHParseDisplayName,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
     ICON_SMALL, ICON_SMALL2, ICONINFO, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
 };
-use windows::core::PCWSTR;
+use windows::core::HSTRING;
 
 struct OwnedBitmap(HBITMAP);
 impl Drop for OwnedBitmap {
@@ -45,7 +52,7 @@ struct OwnedIcon(HICON);
 impl Drop for OwnedIcon {
     fn drop(&mut self) {
         if !self.0.0.is_null() {
-            // SAFETY: `HICON` do `SHGetFileInfoW` cấp riêng.
+            // SAFETY: `HICON` do `IImageList::GetIcon` cấp riêng.
             unsafe {
                 let _ = DestroyIcon(self.0);
             }
@@ -55,17 +62,27 @@ impl Drop for OwnedIcon {
 
 #[derive(Default)]
 pub struct IconCache {
+    /// Cỡ icon (điểm ảnh) đang lưu; đổi DPI thì phải trích lại.
+    px: u32,
     by_exe: HashMap<String, Option<Pic>>,
     by_hwnd: HashMap<isize, Pic>,
 }
 
 impl IconCache {
+    pub fn set_size(&mut self, px: u32) {
+        if self.px != px {
+            self.px = px;
+            self.by_exe.clear();
+            self.by_hwnd.clear();
+        }
+    }
+
     pub fn get(&mut self, hwnd: HWND, exe_path: &str) -> Option<Pic> {
         let key = hwnd.0 as isize;
         if let Some(pic) = self.by_hwnd.get(&key) {
             return Some(pic.clone());
         }
-        if let Some(pic) = window_hicon(hwnd).and_then(|h| hicon_to_pic(h, 24)) {
+        if let Some(pic) = window_hicon(hwnd).and_then(|h| hicon_to_pic(h, self.px)) {
             if self.by_hwnd.len() >= 96 {
                 self.by_hwnd.clear();
             }
@@ -79,7 +96,7 @@ impl IconCache {
         if let Some(cached) = self.by_exe.get(&exe_key) {
             return cached.clone();
         }
-        let pic = exe_icon(exe_path).and_then(|h| hicon_to_pic(h.0, 24));
+        let pic = exe_icon(exe_path).and_then(|h| hicon_to_pic(h.0, self.px));
         if self.by_exe.len() >= 128 {
             self.by_exe.clear();
         }
@@ -121,28 +138,35 @@ fn window_hicon(hwnd: HWND) -> Option<HICON> {
     None
 }
 
-/// Trích icon từ đường dẫn file/shortcut (`.exe`, `.lnk`, ...), trả về `Pic` BGRA cỡ `target_px`.
+/// Trích icon từ đường dẫn file/shortcut (`.exe`, `.lnk`, ...) hoặc tên `shell:AppsFolder\...`, trả về `Pic` BGRA cỡ `target_px`.
 pub fn path_icon_pic(path: &str, target_px: u32) -> Option<Pic> {
     exe_icon(path).and_then(|h| hicon_to_pic(h.0, target_px))
 }
 
+/// Icon 48 px của một mục Shell, lấy từ image list hệ thống nên không dính mũi tên shortcut.
 fn exe_icon(path: &str) -> Option<OwnedIcon> {
-    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut info = SHFILEINFOW::default();
-    // SAFETY: Truy vấn icon file exe; `hIcon` trả về cần giải phóng bằng `DestroyIcon`.
-    let res = unsafe {
-        SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
-            Default::default(),
+    let name = HSTRING::from(path);
+    // SAFETY: `pidl` do Shell cấp và luôn được giải phóng; `HICON` trả về là bản sao riêng của ta.
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(&name, None, &mut pidl, 0, None).ok()?;
+        let mut info = SHFILEINFOW::default();
+        let found = SHGetFileInfoW(
+            windows::core::PCWSTR(pidl.cast()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut info),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
-        )
-    };
-    if res != 0 && !info.hIcon.0.is_null() {
-        Some(OwnedIcon(info.hIcon))
-    } else {
-        None
+            SHGFI_PIDL | SHGFI_SYSICONINDEX,
+        );
+        CoTaskMemFree(Some(pidl.cast()));
+        if found == 0 {
+            return None;
+        }
+        let list: IImageList = SHGetImageList(SHIL_EXTRALARGE as i32).ok()?;
+        list.GetIcon(info.iIcon, ILD_TRANSPARENT.0)
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .map(OwnedIcon)
     }
 }
 
@@ -256,7 +280,7 @@ fn hicon_to_pic(hicon: HICON, target_px: u32) -> Option<Pic> {
     };
 
     if w != target_px || h != target_px {
-        px = downscale_area(w, h, &px, target_px, target_px);
+        px = resample(w, h, &px, target_px, target_px);
     }
     Some(Pic(Arc::new(IconBitmap {
         w: target_px,
@@ -265,30 +289,79 @@ fn hicon_to_pic(hicon: HICON, target_px: u32) -> Option<Pic> {
     })))
 }
 
-fn downscale_area(sw: u32, sh: u32, src: &[u8], dw: u32, dh: u32) -> Vec<u8> {
-    let mut dst = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        let y0 = (y * sh / dh) as usize;
-        let y1 = (((y + 1) * sh).div_ceil(dh) as usize).clamp(y0 + 1, sh as usize);
-        for x in 0..dw {
-            let x0 = (x * sw / dw) as usize;
-            let x1 = (((x + 1) * sw).div_ceil(dw) as usize).clamp(x0 + 1, sw as usize);
-            let mut sum = [0u32; 4];
-            let mut count = 0u32;
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let i = (sy * sw as usize + sx) * 4;
-                    for c in 0..4 {
-                        sum[c] += u32::from(src[i + c]);
-                    }
-                    count += 1;
+/// Thu/phóng ảnh PBGRA bằng Lanczos-3: lọc riêng từng chiều nên giữ được cạnh sắc ở cỡ icon nhỏ.
+fn resample(sw: u32, sh: u32, src: &[u8], dw: u32, dh: u32) -> Vec<u8> {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    let mut rows = vec![[0f32; 4]; dw * sh];
+    for (x, (first, weights)) in lanczos_weights(sw, dw).iter().enumerate() {
+        for y in 0..sh {
+            let out = &mut rows[y * dw + x];
+            for (k, w) in weights.iter().enumerate() {
+                let at = (y * sw + first + k) * 4;
+                for (o, &c) in out.iter_mut().zip(&src[at..at + 4]) {
+                    *o += w * f32::from(c);
                 }
-            }
-            let di = (y * dw + x) as usize * 4;
-            for c in 0..4 {
-                dst[di + c] = (sum[c] / count.max(1)) as u8;
             }
         }
     }
+    let mut dst = Vec::with_capacity(dw * dh * 4);
+    for (first, weights) in lanczos_weights(sh, dh) {
+        for x in 0..dw {
+            let mut sum = [0f32; 4];
+            for (k, w) in weights.iter().enumerate() {
+                for (o, c) in sum.iter_mut().zip(rows[(first + k) * dw + x]) {
+                    *o += w * c;
+                }
+            }
+            // Lanczos có thể vọt lố; màu nhân sẵn không được vượt alpha.
+            let alpha = sum[3].round().clamp(0.0, 255.0);
+            dst.extend(sum[..3].iter().map(|c| c.round().clamp(0.0, alpha) as u8));
+            dst.push(alpha as u8);
+        }
+    }
     dst
+}
+
+/// Với mỗi điểm đích: điểm nguồn đầu tiên và các trọng số (tổng bằng 1).
+fn lanczos_weights(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+    const LOBES: f32 = 3.0;
+    let sinc = |x: f32| {
+        let p = std::f32::consts::PI * x;
+        if p.abs() < 1e-4 { 1.0 } else { p.sin() / p }
+    };
+    let ratio = src as f32 / dst as f32;
+    let stretch = ratio.max(1.0);
+    (0..dst)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * ratio - 0.5;
+            let first = (center - LOBES * stretch).ceil().max(0.0) as usize;
+            let last = ((center + LOBES * stretch).floor() as usize).min(src - 1);
+            let mut weights: Vec<f32> = (first..=last)
+                .map(|s| {
+                    let t = (s as f32 - center) / stretch;
+                    if t.abs() < LOBES { sinc(t) * sinc(t / LOBES) } else { 0.0 }
+                })
+                .collect();
+            let total: f32 = weights.iter().sum();
+            weights.iter_mut().for_each(|w| *w /= total);
+            (first, weights)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_keeps_flat_color_and_valid_premultiplied_pixels() {
+        let flat = [40u8, 80, 120, 200].repeat(32 * 32);
+        assert_eq!(resample(32, 32, &flat, 24, 24), [40u8, 80, 120, 200].repeat(24 * 24));
+
+        // Nửa trái đặc, nửa phải trong suốt: cạnh chỉ nhoè quanh ranh giới.
+        let edge: Vec<u8> = (0..48 * 48).flat_map(|i| if i % 48 < 24 { [255u8; 4] } else { [0; 4] }).collect();
+        let out = resample(48, 48, &edge, 24, 24);
+        assert!(out.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|&c| c <= p[3])));
+        assert_eq!((out[4 * 4 + 3], out[19 * 4 + 3]), (255, 0));
+    }
 }

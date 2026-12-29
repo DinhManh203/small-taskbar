@@ -50,6 +50,14 @@ pub struct Config {
     pub hide_windows_taskbar: bool,
     /// Hiển thị giây trên đồng hồ.
     pub show_seconds: bool,
+    /// Dáng cụm nổi kiểu Pilune (3 đảo 4 px tách nhau) thay vì một dải liền.
+    pub clustered: bool,
+    /// Hiện cụm nhỏ đo CPU / RAM ở góc trái thanh.
+    pub show_sys_chip: bool,
+    /// Gom các cửa sổ cùng ứng dụng vào một nút trên dock.
+    pub group_windows: bool,
+    /// Hiện tên cạnh icon ứng dụng trên thanh khi đủ chỗ.
+    pub app_labels: bool,
     /// Chế độ nền giao diện. Mặc định `Translucent` (kính mờ trong suốt).
     pub theme: ThemeMode,
     /// Độ mờ Gaussian Blur (DIP) cho nền Translucent (`1.0..=48.0`).
@@ -62,6 +70,8 @@ pub struct Config {
     pub enable_hotkeys: bool,
     /// Dùng Start Menu riêng của TaskbarUI (bo góc 4 px, không viền, Translucent).
     pub custom_start_menu: bool,
+    /// Start Menu hiện mọi ứng dụng trên máy; tắt thì chỉ hiện ứng dụng có sẵn của Windows.
+    pub start_all_apps: bool,
     /// Kiểu chuyển động êm (không nảy quá đích) thay vì lò xo nảy nhẹ.
     pub smooth_motion: bool,
 }
@@ -80,12 +90,17 @@ impl Default for Config {
             reserve_space: true,
             hide_windows_taskbar: true,
             show_seconds: true,
+            clustered: true,
+            show_sys_chip: true,
+            group_windows: true,
+            app_labels: false,
             theme: ThemeMode::Translucent,
             glass_blur: 20.0,
             glass_opacity: 0.56,
             follow_wallpaper_accent: true,
             enable_hotkeys: true,
             custom_start_menu: true,
+            start_all_apps: false,
             smooth_motion: false,
         }
     }
@@ -154,6 +169,11 @@ impl Config {
                 ("bar", "reserve_space") => parse_bool(val, &mut cfg.reserve_space),
                 ("bar", "hide_windows_taskbar") => parse_bool(val, &mut cfg.hide_windows_taskbar),
                 ("bar", "show_seconds") => parse_bool(val, &mut cfg.show_seconds),
+                ("bar", "clustered") => parse_bool(val, &mut cfg.clustered),
+                ("bar", "show_sys_chip") => parse_bool(val, &mut cfg.show_sys_chip),
+                ("bar", "group_windows") => parse_bool(val, &mut cfg.group_windows),
+                ("bar", "app_labels") => parse_bool(val, &mut cfg.app_labels),
+                ("behavior", "start_all_apps") => parse_bool(val, &mut cfg.start_all_apps),
                 ("theme", "mode") | ("appearance", "theme") => {
                     if let Some(t) = ThemeMode::parse(val) {
                         cfg.theme = t;
@@ -188,6 +208,10 @@ impl Config {
              reserve_space = {}\n\
              hide_windows_taskbar = {}\n\
              show_seconds = {}\n\
+             clustered = {}\n\
+             show_sys_chip = {}\n\
+             group_windows = {}\n\
+             app_labels = {}\n\
              \n\
              [theme]\n\
              # translucent | solid | wallpaper\n\
@@ -199,6 +223,7 @@ impl Config {
              [behavior]\n\
              enable_hotkeys = {}\n\
              custom_start_menu = {}\n\
+             start_all_apps = {}\n\
              smooth_motion = {}\n",
             self.edge.key(),
             self.full_width,
@@ -211,12 +236,17 @@ impl Config {
             self.reserve_space,
             self.hide_windows_taskbar,
             self.show_seconds,
+            self.clustered,
+            self.show_sys_chip,
+            self.group_windows,
+            self.app_labels,
             self.theme.key(),
             self.glass_blur,
             self.glass_opacity,
             self.follow_wallpaper_accent,
             self.enable_hotkeys,
             self.custom_start_menu,
+            self.start_all_apps,
             self.smooth_motion,
         )
     }
@@ -271,6 +301,9 @@ mod tests {
             gap: 8.0,
             radius: 4.0,
             show_border: false,
+            group_windows: false,
+            app_labels: true,
+            start_all_apps: true,
             theme: ThemeMode::Translucent,
             glass_blur: 24.0,
             glass_opacity: 0.62,

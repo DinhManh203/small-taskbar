@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
 };
@@ -140,6 +140,7 @@ impl WarpPainter {
     }
 }
 
+/// Vẽ icon vào ô `w × h` DIP, canh theo điểm ảnh; icon đã đúng cỡ thì chép nguyên từng điểm.
 pub fn draw_pic(rt: &ID2D1RenderTarget, pic: &Pic, x: f32, y: f32, w: f32, h: f32, opacity: f32) {
     let b = &pic.0;
     if b.w == 0 || b.h == 0 || b.px.len() < (b.w * b.h * 4) as usize {
@@ -153,6 +154,14 @@ pub fn draw_pic(rt: &ID2D1RenderTarget, pic: &Pic, x: f32, y: f32, w: f32, h: f3
         dpiX: 96.0,
         dpiY: 96.0,
     };
+    let (mut dpi, mut dpi_y) = (96.0f32, 96.0f32);
+    // SAFETY: Hai con trỏ trỏ tới biến cục bộ hợp lệ.
+    unsafe { rt.GetDpi(&mut dpi, &mut dpi_y) };
+    let s = dpi / 96.0;
+    let snap = |v: f32| (v * s).round() / s;
+    let (x, y, w, h) = (snap(x), snap(y), snap(w), snap(h));
+    let exact = (w * s).round() as u32 == b.w && (h * s).round() as u32 == b.h;
+    let mode = if exact { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
     // SAFETY: `b.px` chứa đúng dữ liệu PBGRA32 trong suốt lời gọi `CreateBitmap` và `DrawBitmap`.
     unsafe {
         if let Ok(bmp) = rt.CreateBitmap(
@@ -170,7 +179,7 @@ pub fn draw_pic(rt: &ID2D1RenderTarget, pic: &Pic, x: f32, y: f32, w: f32, h: f3
                     bottom: y + h,
                 }),
                 opacity.clamp(0.0, 1.0),
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                mode,
                 None,
             );
         }

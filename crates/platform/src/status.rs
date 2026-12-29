@@ -139,3 +139,17 @@ pub fn step_volume(delta_steps: i32) -> AudioStatus {
     }
     read_audio()
 }
+
+pub fn set_volume(ratio: f32) -> AudioStatus {
+    if let Some(ep) = master_volume() {
+        let clamped = ratio.clamp(0.0, 1.0);
+        // SAFETY: `ep` hợp lệ, `clamped` trong `[0.0, 1.0]`.
+        unsafe {
+            let _ = ep.SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+            if clamped > 0.0 && ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
+                let _ = ep.SetMute(false, std::ptr::null());
+            }
+        }
+    }
+    read_audio()
+}

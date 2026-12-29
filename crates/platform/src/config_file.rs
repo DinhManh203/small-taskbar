@@ -1,4 +1,4 @@
-//! Đọc/ghi `%APPDATA%\TaskbarUI\config.toml` và mở bằng trình soạn thảo mặc định.
+//! Đọc/ghi `%APPDATA%\TaskbarUI\config.toml`, thứ tự dock (`dock-order.txt`) và mở bằng trình soạn thảo mặc định.
 
 use std::ffi::OsString;
 use std::fs;
@@ -48,6 +48,22 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
     let tmp = path.with_extension("toml.tmp");
     fs::write(&tmp, cfg.to_toml())?;
     fs::rename(tmp, path)
+}
+
+fn dock_order_path() -> Option<PathBuf> {
+    config_path().map(|p| p.with_file_name("dock-order.txt"))
+}
+
+/// Thứ tự ứng dụng trên thanh do người dùng kéo thả, mỗi dòng một mã ứng dụng.
+pub fn load_dock_order() -> Vec<String> {
+    let text = dock_order_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
+    text.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
+pub fn save_dock_order(order: &[String]) {
+    if let Some(path) = dock_order_path() {
+        let _ = fs::write(path, order.join("\n"));
+    }
 }
 
 pub fn open_in_editor() {

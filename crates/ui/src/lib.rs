@@ -2,7 +2,10 @@
 //! lò xo GPU, menu chuột phải và tooltip.
 
 pub mod bar;
+pub mod control;
 pub mod glass;
+mod glyph;
+pub mod icons;
 pub mod painter;
 pub mod popup;
 pub mod spring;
@@ -10,4 +13,5 @@ pub mod start;
 pub mod text;
 
 pub use bar::{BarEvent, BarView, BarWindow, Placement, run};
+pub use control::{ControlAction, ControlStyle, ControlWindow, Panel};
 pub use start::{StartStyle, StartWindow};

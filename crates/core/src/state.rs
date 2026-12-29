@@ -3,16 +3,21 @@
 use crate::clock::LocalTime;
 use crate::color::{Palette, ThemeMode, WallpaperTint};
 use crate::config::{Config, Edge};
-use crate::data::{MenuAction, MenuItem, StatusSnapshot, WindowEntry};
+use crate::data::{MenuAction, MenuItem, QuickStatus, StatusSnapshot, SystemMetrics, WindowEntry};
+use crate::groups::{AppArranger, AppGroup};
 use crate::layout::HitTarget;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
     pub config: Config,
+    pub now: LocalTime,
     pub time_text: String,
     pub date_text: String,
-    pub apps: Vec<WindowEntry>,
+    pub apps: Vec<AppGroup>,
+    pub arranger: AppArranger,
     pub status: StatusSnapshot,
+    pub metrics: SystemMetrics,
+    pub quick: QuickStatus,
     pub wallpaper_tint: Option<WallpaperTint>,
     pub glass_active: bool,
     pub fullscreen: bool,
@@ -24,7 +29,11 @@ pub struct AppState {
 pub enum Action {
     Tick(LocalTime),
     SetApps(Vec<WindowEntry>),
+    /// Kéo nút chứa cửa sổ `hwnd` về vị trí thứ `to` trên dock.
+    MoveApp { hwnd: isize, to: usize },
     SetStatus(StatusSnapshot),
+    SetMetrics(SystemMetrics),
+    SetQuick(QuickStatus),
     SetWallpaperTint(Option<WallpaperTint>),
     SetGlassAvailable(bool),
     SetFullscreen(bool),
@@ -49,11 +58,15 @@ impl AppState {
         let glass_active = config.theme == ThemeMode::Translucent && glass_available;
         let palette = Palette::for_mode(config.theme, None, config.glass_opacity, glass_active);
         Self {
+            now,
             time_text: now.format_time(config.show_seconds),
             date_text: now.format_date(),
             config,
             apps: Vec::new(),
+            arranger: AppArranger::default(),
             status: StatusSnapshot::default(),
+            metrics: SystemMetrics::default(),
+            quick: QuickStatus::default(),
             wallpaper_tint: None,
             glass_active,
             fullscreen: false,
@@ -74,9 +87,16 @@ impl AppState {
             Palette::for_mode(self.config.theme, tint, self.config.glass_opacity, self.glass_active);
     }
 
+    /// Xếp lại dock từ các cửa sổ đang có sau khi đổi `group_windows` hoặc kéo nút.
+    fn regroup(&mut self) {
+        let windows = self.apps.drain(..).flat_map(|g| g.windows).collect();
+        self.apps = self.arranger.arrange(windows, self.config.group_windows);
+    }
+
     pub fn on(&mut self, action: Action, glass_available: bool) -> Update {
         match action {
             Action::Tick(now) => {
+                self.now = now;
                 let next_time = now.format_time(self.config.show_seconds);
                 let next_date = now.format_date();
                 let changed = next_time != self.time_text || next_date != self.date_text;
@@ -86,18 +106,42 @@ impl AppState {
                 }
                 Update { repaint: changed, ..Default::default() }
             }
-            Action::SetApps(apps) => {
+            Action::SetApps(windows) => {
+                let apps = self.arranger.arrange(windows, self.config.group_windows);
                 let changed = self.apps != apps;
                 if changed {
                     self.apps = apps;
                 }
                 Update { repaint: changed, ..Default::default() }
             }
+            Action::MoveApp { hwnd, to } => {
+                let from = self.apps.iter().position(|g| g.contains(hwnd));
+                let moved = from.is_some_and(|f| f != to) && to < self.apps.len();
+                if let (Some(from), true) = (from, moved) {
+                    self.arranger.move_group(&self.apps[from], &self.apps[to]);
+                    self.regroup();
+                }
+                Update { repaint: moved, ..Default::default() }
+            }
             Action::SetStatus(status) => {
                 let changed = self.status != status;
                 if changed {
                     self.status = status;
                 }
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetMetrics(metrics) => {
+                let changed = self.metrics.cpu_pct != metrics.cpu_pct
+                    || self.metrics.ram_pct != metrics.ram_pct
+                    || (self.metrics.ram_used_gb - metrics.ram_used_gb).abs() >= 0.1;
+                if changed {
+                    self.metrics = metrics;
+                }
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetQuick(quick) => {
+                let changed = self.quick != quick;
+                self.quick = quick;
                 Update { repaint: changed, ..Default::default() }
             }
             Action::SetWallpaperTint(tint) => {
@@ -147,6 +191,7 @@ impl AppState {
                     || (self.config.width - cfg.width).abs() > 0.01
                     || (self.config.radius - cfg.radius).abs() > 0.01;
                 self.config = cfg;
+                self.regroup();
                 self.refresh_palette(glass_available);
                 Update {
                     repaint: true,
@@ -167,6 +212,41 @@ impl AppState {
                         repaint: true,
                         relayout: true,
                         sync_appbar: true,
+                        save_config: true,
+                        ..Default::default()
+                    }
+                }
+                MenuAction::ToggleClustered => {
+                    self.config.clustered = !self.config.clustered;
+                    Update {
+                        repaint: true,
+                        relayout: true,
+                        save_config: true,
+                        ..Default::default()
+                    }
+                }
+                MenuAction::ToggleSysChip => {
+                    self.config.show_sys_chip = !self.config.show_sys_chip;
+                    Update {
+                        repaint: true,
+                        relayout: true,
+                        save_config: true,
+                        ..Default::default()
+                    }
+                }
+                MenuAction::ToggleGroupWindows => {
+                    self.config.group_windows = !self.config.group_windows;
+                    self.regroup();
+                    Update {
+                        repaint: true,
+                        save_config: true,
+                        ..Default::default()
+                    }
+                }
+                MenuAction::ToggleMotion => {
+                    self.config.smooth_motion = !self.config.smooth_motion;
+                    Update {
+                        repaint: true,
                         save_config: true,
                         ..Default::default()
                     }
@@ -225,109 +305,77 @@ impl AppState {
     }
 
     pub fn bar_menu(&self) -> Vec<MenuItem> {
+        let c = &self.config;
+        let item = |label: &str, checked, separator_before, action| MenuItem {
+            label: label.into(),
+            checked,
+            danger: action == MenuAction::Exit,
+            separator_before,
+            action,
+        };
+        let move_to = if c.edge == Edge::Top { "Chuyển xuống mép dưới" } else { "Chuyển lên mép trên" };
         vec![
-            MenuItem {
-                label: if self.config.edge == Edge::Top {
-                    "Chuyển xuống mép dưới".into()
-                } else {
-                    "Chuyển lên mép trên".into()
-                },
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::ToggleEdge,
-            },
-            MenuItem {
-                label: format!("Nền: {}", self.config.theme.label()),
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::CycleTheme,
-            },
-            MenuItem {
-                label: "Viền mảnh 1 px".into(),
-                checked: Some(self.config.show_border),
-                danger: false,
-                separator_before: false,
-                action: MenuAction::ToggleBorder,
-            },
-            MenuItem {
-                label: "Hiện giây đồng hồ".into(),
-                checked: Some(self.config.show_seconds),
-                danger: false,
-                separator_before: false,
-                action: MenuAction::ToggleSeconds,
-            },
-            MenuItem {
-                label: "Ẩn taskbar Windows".into(),
-                checked: Some(self.config.hide_windows_taskbar),
-                danger: false,
-                separator_before: true,
-                action: MenuAction::ToggleHideTaskbar,
-            },
-            MenuItem {
-                label: "Start Menu riêng (TaskbarUI)".into(),
-                checked: Some(self.config.custom_start_menu),
-                danger: false,
-                separator_before: false,
-                action: MenuAction::ToggleCustomStart,
-            },
-            MenuItem {
-                label: "Mở config.toml".into(),
-                checked: None,
-                danger: false,
-                separator_before: true,
-                action: MenuAction::OpenConfig,
-            },
-            MenuItem {
-                label: "Tải lại cấu hình".into(),
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::ReloadConfig,
-            },
-            MenuItem {
-                label: "Thoát & trả lại taskbar".into(),
-                checked: None,
-                danger: true,
-                separator_before: true,
-                action: MenuAction::Exit,
-            },
+            item(&format!("Nền: {}", c.theme.label()), None, false, MenuAction::CycleTheme),
+            item(move_to, None, false, MenuAction::ToggleEdge),
+            item("Tách thành cụm nổi", Some(c.clustered), true, MenuAction::ToggleClustered),
+            item("Viền mảnh", Some(c.show_border), false, MenuAction::ToggleBorder),
+            item("Chuyển động êm", Some(c.smooth_motion), false, MenuAction::ToggleMotion),
+            item("CPU / RAM", Some(c.show_sys_chip), true, MenuAction::ToggleSysChip),
+            item("Giây trên đồng hồ", Some(c.show_seconds), false, MenuAction::ToggleSeconds),
+            item("Gom cửa sổ cùng ứng dụng", Some(c.group_windows), false, MenuAction::ToggleGroupWindows),
+            item("Ẩn taskbar Windows", Some(c.hide_windows_taskbar), true, MenuAction::ToggleHideTaskbar),
+            item("Start Menu riêng", Some(c.custom_start_menu), false, MenuAction::ToggleCustomStart),
+            item("Mở file cấu hình", None, true, MenuAction::OpenConfig),
+            item("Tải lại cấu hình", None, false, MenuAction::ReloadConfig),
+            item("Thoát và trả lại taskbar", None, true, MenuAction::Exit),
         ]
     }
 
-    pub fn app_menu(&self, hwnd: isize, minimized: bool) -> Vec<MenuItem> {
-        vec![
-            MenuItem {
-                label: if minimized { "Khôi phục" } else { "Thu nhỏ" }.into(),
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::AppToggleMinMax(hwnd),
-            },
-            MenuItem {
-                label: "Phóng to".into(),
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::AppMaximize(hwnd),
-            },
-            MenuItem {
-                label: "Mở cửa sổ mới".into(),
-                checked: None,
-                danger: false,
-                separator_before: false,
-                action: MenuAction::AppNewInstance(hwnd),
-            },
-            MenuItem {
-                label: "Đóng cửa sổ".into(),
-                checked: None,
-                danger: true,
-                separator_before: true,
-                action: MenuAction::AppClose(hwnd),
-            },
-        ]
+    /// Menu chuột phải của một nút trên dock. Nhóm nhiều cửa sổ chỉ có các lệnh nói rõ áp vào đâu.
+    pub fn app_menu(&self, group: &AppGroup) -> Vec<MenuItem> {
+        let main = group.main();
+        let count = group.windows.len();
+        let item = |label: &str, danger, separator_before, action| MenuItem {
+            label: label.into(),
+            checked: None,
+            danger,
+            separator_before,
+            action,
+        };
+        let new_window = MenuAction::AppNewInstance(main.hwnd);
+        let close = MenuAction::AppClose(main.hwnd);
+        if count == 1 {
+            let toggle = if main.minimized { "Khôi phục" } else { "Thu nhỏ" };
+            return vec![
+                item(toggle, false, false, MenuAction::AppToggleMinMax(main.hwnd)),
+                item("Phóng to", false, false, MenuAction::AppMaximize(main.hwnd)),
+                item("Mở cửa sổ mới", false, false, new_window),
+                item("Đóng cửa sổ", true, true, close),
+            ];
+        }
+        let mut items: Vec<MenuItem> = window_items(group).collect();
+        items.extend([
+            item("Mở cửa sổ mới", false, true, new_window),
+            item("Đóng cửa sổ dùng gần nhất", true, true, close),
+            item(&format!("Đóng tất cả {count} cửa sổ"), true, false, MenuAction::AppCloseGroup(main.hwnd)),
+        ]);
+        items
     }
+
+    /// Danh sách chọn cửa sổ cho một nhóm (bấm trái) hoặc cho các nhóm bị tràn (`+N`).
+    pub fn window_menu(groups: &[AppGroup]) -> Vec<MenuItem> {
+        groups.iter().flat_map(window_items).collect()
+    }
+}
+
+fn window_items(group: &AppGroup) -> impl Iterator<Item = MenuItem> + '_ {
+    group.windows.iter().map(|w| MenuItem {
+        label: w.title.clone(),
+        checked: Some(w.active),
+        danger: false,
+        separator_before: false,
+        action: MenuAction::AppActivate(w.hwnd),
+    })
 }
 
 #[cfg(test)]
@@ -356,6 +404,32 @@ mod tests {
         assert!(!st.on(Action::Hover(None), true).repaint);
         assert!(st.on(Action::Hover(Some(HitTarget::Start)), true).repaint);
         assert!(st.on(Action::MenuCommand(MenuAction::Exit), true).exit);
+    }
+
+    #[test]
+    fn app_menus_follow_group_size() {
+        let win = |hwnd, app: &str| WindowEntry {
+            hwnd,
+            title: format!("w{hwnd}"),
+            app_id: app.into(),
+            icon: None,
+            active: hwnd == 1,
+            minimized: false,
+        };
+        let mut st = AppState::new(Config::default(), sample(10, 0), true);
+        let list = vec![win(1, "a"), win(2, "a"), win(3, "b")];
+        assert!(st.on(Action::SetApps(list.clone()), true).repaint);
+        assert!(!st.on(Action::SetApps(list), true).repaint);
+        assert_eq!(st.apps.len(), 2);
+        let multi = st.apps.iter().find(|g| g.contains(1)).unwrap();
+        let single = st.apps.iter().find(|g| g.contains(3)).unwrap();
+        assert!(st.app_menu(multi).iter().any(|m| m.action == MenuAction::AppCloseGroup(1)));
+        assert_eq!(st.app_menu(single).len(), 4);
+        assert!(!st.app_menu(single)[0].separator_before);
+        assert_eq!(AppState::window_menu(&st.apps).len(), 3);
+
+        assert!(st.on(Action::MenuCommand(MenuAction::ToggleGroupWindows), true).save_config);
+        assert_eq!(st.apps.len(), 3);
     }
 
     #[test]

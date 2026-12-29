@@ -49,9 +49,9 @@ impl ThemeMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Translucent => "Trong mờ (Translucent)",
-            Self::Solid => "Màu đơn (Solid)",
-            Self::Wallpaper => "Theo hình nền (Wallpaper)",
+            Self::Translucent => "Trong mờ",
+            Self::Solid => "Màu đơn",
+            Self::Wallpaper => "Theo hình nền",
         }
     }
 
@@ -107,14 +107,14 @@ impl Palette {
         let (base_bg, popup_base) = match mode {
             ThemeMode::Translucent => {
                 let bg = Color::rgb(0x0E1116);
-                let pop = Color::rgb(0x13171E);
+                let pop = Color::rgb(0x242424);
                 if glass_active {
-                    (bg.alpha(opacity), pop.alpha((opacity + 0.14).min(0.92)))
+                    (bg.alpha(opacity), pop.alpha((opacity + 0.30).min(0.95)))
                 } else {
                     (bg.alpha(0.90), pop.alpha(0.95))
                 }
             }
-            ThemeMode::Solid => (Color::rgb(0x14161A), Color::rgb(0x1B1E24)),
+            ThemeMode::Solid => (Color::rgb(0x14161A), Color::rgb(0x2C2C2C)),
             ThemeMode::Wallpaper => match tint {
                 Some(t) => (clamp_bg(t.deep), clamp_bg(t.top)),
                 None => (Color::rgb(0x12151C), Color::rgb(0x191E28)),

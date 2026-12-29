@@ -3,7 +3,12 @@
 //! - `Win+S` mở bảng tìm kiếm của TaskbarUI.
 //! - Mọi tổ hợp `Win+E`, `Win+R`, `Win+D`, `Win+L`, `Win+Shift+S`, ... đi qua nguyên vẹn.
 //! - Hỗ trợ `Win+1..9` khi taskbar Windows đang ẩn.
+//!
+//! Khi ứng dụng quyền quản trị (Task Manager) đang ở trước, Windows không cho hook thấy phím nào. Lúc đó
+//! phím Win được nhận bằng phím nóng: vừa nhấn xuống thì thanh giữ focus thay ứng dụng để hook thấy tiếp,
+//! bấm thêm phím khác thì trả focus ngay cho ứng dụng trước khi Windows xử lý tổ hợp đó.
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -12,14 +17,16 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_S, VK_SHIFT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
-    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
+    PostMessageW, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+use crate::apps;
 
 pub const WM_APP_HOTKEY: u32 = WM_APP + 3;
 /// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm).
@@ -37,9 +44,16 @@ static SEARCH_HELD: AtomicBool = AtomicBool::new(false);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Phím Win đang giữ và còn là bấm đơn hay không. Giữ lâu vẫn tính, như Windows.
 static WIN_TAP: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+/// Cửa sổ quyền quản trị đang nhường focus cho thanh trong lúc phím Win được giữ.
+static LENDER: AtomicIsize = AtomicIsize::new(0);
+
+/// Mã phím nóng của từng phím Win; mã 1 là của `shell_ui`.
+const WIN_HOTKEYS: [(i32, VIRTUAL_KEY); 2] = [(2, VK_LWIN), (3, VK_RWIN)];
 
 pub struct Hotkeys {
     thread: Option<JoinHandle<()>>,
+    /// Đang nhận phím Win bằng phím nóng.
+    win_hotkeys: Cell<bool>,
 }
 
 impl Hotkeys {
@@ -73,7 +87,54 @@ impl Hotkeys {
         });
         Self {
             thread: Some(thread),
+            win_hotkeys: Cell::new(false),
         }
+    }
+
+    /// Bật khi ứng dụng quyền quản trị đang ở trước. Gọi từ luồng của cửa sổ thanh.
+    pub fn cover_elevated(&self, on: bool) {
+        let on = on && START_KEY.load(Ordering::Acquire);
+        if self.win_hotkeys.replace(on) == on {
+            return;
+        }
+        let bar = Some(HWND(TARGET.load(Ordering::Acquire) as *mut _));
+        for (id, vk) in WIN_HOTKEYS {
+            // SAFETY: Phím nóng gắn với cửa sổ của ta. Không đăng ký được thì Start gốc tự mở rồi được thay như cũ.
+            unsafe {
+                if on {
+                    let _ = RegisterHotKey(bar, id, MOD_WIN | MOD_NOREPEAT, u32::from(vk.0));
+                } else {
+                    let _ = UnregisterHotKey(bar, id);
+                }
+            }
+        }
+    }
+
+    /// Xử lý `WM_HOTKEY` của phím Win; `true` nếu đúng là nó.
+    pub fn on_win_hotkey(&self, msg: u32, id: usize) -> bool {
+        let Some(&(_, vk)) = WIN_HOTKEYS.iter().find(|h| msg == WM_HOTKEY && h.0 as usize == id) else {
+            return false;
+        };
+        // Ứng dụng thường ở trước thì hook đã tự thấy phím.
+        if !apps::foreground_is_elevated() {
+            return true;
+        }
+        if let Ok(mut g) = WIN_TAP.lock() {
+            *g = Some((u32::from(vk.0), true));
+        }
+        // SAFETY: Chỉ đổi foreground sang cửa sổ của ta; vừa nhận phím nóng nên Windows cho phép.
+        unsafe {
+            LENDER.store(GetForegroundWindow().0 as isize, Ordering::Release);
+            let _ = SetForegroundWindow(HWND(TARGET.load(Ordering::Acquire) as *mut _));
+        }
+        if !held(vk) {
+            // Nhả quá nhanh, hook không kịp thấy: Start gốc đang mở và sẽ được thay như cũ.
+            LENDER.store(0, Ordering::Release);
+            if let Ok(mut g) = WIN_TAP.lock() {
+                *g = None;
+            }
+        }
+        true
     }
 
     pub fn set_enabled(&self, numbers: bool) {
@@ -91,6 +152,7 @@ impl Hotkeys {
 
 impl Drop for Hotkeys {
     fn drop(&mut self) {
+        self.cover_elevated(false);
         NUMBER_KEYS.store(false, Ordering::Release);
         START_KEY.store(false, Ordering::Release);
         SEARCH_KEY.store(false, Ordering::Release);
@@ -114,6 +176,26 @@ impl Drop for Hotkeys {
 fn held(key: VIRTUAL_KEY) -> bool {
     // SAFETY: Đọc trạng thái phím không chặn luồng.
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+}
+
+/// Phím Win đang được giữ thì thanh giữ focus tới khi nhả, rồi mới trả cho `lender`.
+pub(crate) fn win_key_holds_focus(lender: isize) -> bool {
+    let tapping = WIN_TAP.lock().is_ok_and(|g| g.is_some_and(|(vk, solo)| solo && held(VIRTUAL_KEY(vk as u16))));
+    if tapping {
+        LENDER.store(lender, Ordering::Release);
+    }
+    tapping
+}
+
+/// Trả focus cho ứng dụng quyền quản trị đã nhường, để tổ hợp đang bấm tác động lên đúng nó.
+fn give_back_focus() {
+    let lender = LENDER.swap(0, Ordering::AcqRel);
+    if lender != 0 {
+        // SAFETY: Tiến trình ta đang giữ foreground nên được phép nhường lại; cửa sổ đã đóng thì bỏ qua.
+        unsafe {
+            let _ = SetForegroundWindow(HWND(lender as *mut _));
+        }
+    }
 }
 
 fn notify(msg: u32, wparam: usize) -> bool {
@@ -174,6 +256,7 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
                     .ok()
                     .and_then(|mut g| g.take())
                     .is_some_and(|(vk, solo)| vk == kbd.vkCode && solo);
+                LENDER.store(0, Ordering::Release);
                 if fire {
                     send_mask_tap();
                     notify(WM_APP_START_KEY, 0);
@@ -209,6 +292,7 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
                     return LRESULT(1);
                 }
             }
+            give_back_focus();
         } else if !injected && is_up && kbd.vkCode == u32::from(VK_S.0) {
             SEARCH_HELD.store(false, Ordering::Release);
         }

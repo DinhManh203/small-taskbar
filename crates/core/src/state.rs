@@ -1,5 +1,6 @@
 //! Trạng thái chính và luật cập nhật thuần: dữ liệu không đổi thì không yêu cầu vẽ lại.
 
+use crate::snap::SnapTracker;
 use crate::clock::LocalTime;
 use crate::color::{Palette, ThemeMode, WallpaperTint};
 use crate::config::{Config, Edge};
@@ -19,6 +20,8 @@ pub struct AppState {
     pub status: StatusSnapshot,
     pub metrics: SystemMetrics,
     pub quick: QuickStatus,
+    /// Các nhóm cửa sổ đang chia màn hình.
+    pub snaps: SnapTracker,
     /// Pin thiết bị không dây từ BatteryHub.
     pub gadgets: Vec<Gadget>,
     tray: Vec<TrayIcon>,
@@ -80,6 +83,7 @@ impl AppState {
             status: StatusSnapshot::default(),
             metrics: SystemMetrics::default(),
             quick: QuickStatus::default(),
+            snaps: SnapTracker::default(),
             gadgets: Vec::new(),
             tray: Vec::new(),
             tray_open: false,
@@ -136,8 +140,9 @@ impl AppState {
                 Update { repaint: changed, ..Default::default() }
             }
             Action::SetApps(windows) => {
+                let regrouped = self.snaps.update(&windows);
                 let apps = self.arranger.arrange(windows, self.config.group_windows);
-                let changed = self.apps != apps;
+                let changed = self.apps != apps || regrouped;
                 if changed {
                     self.apps = apps;
                 }
@@ -475,6 +480,7 @@ mod tests {
             icon: None,
             active: hwnd == 1,
             minimized: false,
+            snap: None,
         };
         let mut st = AppState::new(Config::default(), sample(10, 0), true);
         let list = vec![win(1, "a"), win(2, "a"), win(3, "b")];

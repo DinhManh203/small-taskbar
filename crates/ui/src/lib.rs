@@ -9,6 +9,7 @@ pub mod icons;
 pub mod motion;
 pub mod painter;
 pub mod popup;
+pub mod preview;
 pub mod spring;
 pub mod start;
 pub mod text;

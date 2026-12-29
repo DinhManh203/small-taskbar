@@ -11,6 +11,8 @@ use taskbar_core::color::{Color, Palette};
 use taskbar_core::config::{Config, Edge};
 use taskbar_core::data::{MenuAction, MenuItem, NetKind, QuickStatus, StatusSnapshot, SystemMetrics, TrayIcon};
 use taskbar_core::groups::AppGroup;
+use taskbar_core::preview::preview_items;
+use taskbar_core::snap::SnapGroup;
 use taskbar_core::gadgets::Gadget;
 use taskbar_core::layout::{
     APP_ICON, APP_SLOT_LABEL_MIN, BarLayout, BarSpec, HitTarget, RectF, TRAY_ICON,
@@ -23,7 +25,7 @@ use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
     CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
@@ -44,7 +46,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
@@ -60,6 +62,7 @@ use crate::glass::{self, GlassBrush};
 use crate::{glyph, icons};
 use crate::painter::{WarpPainter, draw_pic};
 use crate::popup::{PopupMenu, Tooltip};
+use crate::preview::{PreviewPlace, PreviewWindow};
 use crate::motion::{self, Glow, Lap, WM_APP_FRAME};
 use crate::spring;
 use crate::start::{StartStyle, StartWindow};
@@ -71,8 +74,14 @@ const TIMER_CLOCK: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
 const TIMER_REHIDE: usize = 4;
+const TIMER_PREVIEW: usize = 5;
 const STATUS_INTERVAL_MS: u32 = 2_000;
 const TOOLTIP_DELAY_MS: u32 = 420;
+/// Đang xem ảnh cửa sổ của một ứng dụng thì rê sang ứng dụng khác là đổi gần như ngay.
+const PREVIEW_SWITCH_MS: u32 = 60;
+/// Nhịp xem con trỏ còn ở bảng ảnh không; rời đi đủ số nhịp này mới đóng.
+const PREVIEW_CHECK_MS: u32 = 80;
+const PREVIEW_AWAY: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
@@ -94,6 +103,8 @@ pub struct BarView {
     pub time: String,
     pub date: String,
     pub apps: Vec<AppGroup>,
+    /// Các nhóm cửa sổ đang chia màn hình.
+    pub snaps: Vec<SnapGroup>,
     pub status: StatusSnapshot,
     pub metrics: SystemMetrics,
     pub quick: QuickStatus,
@@ -134,6 +145,8 @@ impl BarView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BarEvent {
+    /// Sắp hiện ảnh cửa sổ của một nút.
+    PreviewOpening,
     Tick,
     StatusPoll,
     DisplayChanged,
@@ -263,6 +276,13 @@ struct BarState {
     text: Rc<TextEngine>,
     menu: RefCell<Option<PopupMenu>>,
     tooltip: RefCell<Option<Tooltip>>,
+    preview: RefCell<Option<PreviewWindow>>,
+    /// Số nhịp liên tiếp con trỏ không ở bảng ảnh hay nút của nó.
+    preview_away: Cell<u8>,
+    /// Chỗ con trỏ đứng khi bảng ảnh vừa xếp lại: bảng co vào thì vẫn giữ mở tới khi chuột nhúc nhích.
+    preview_rest: Cell<Option<POINT>>,
+    /// Bảng ảnh mở do bấm: bấm lại nút đó thì đóng.
+    preview_clicked: Cell<bool>,
     start_menu: RefCell<Option<StartWindow>>,
     control_center: RefCell<Option<ControlWindow>>,
     view: RefCell<BarView>,
@@ -379,6 +399,10 @@ impl BarWindow {
             text: Rc::clone(&text),
             menu: RefCell::new(None),
             tooltip: RefCell::new(None),
+            preview: RefCell::new(None),
+            preview_away: Cell::new(0),
+            preview_rest: Cell::new(None),
+            preview_clicked: Cell::new(false),
             start_menu: RefCell::new(None),
             control_center: RefCell::new(None),
             view: RefCell::new(initial),
@@ -409,6 +433,14 @@ impl BarWindow {
             }
         }) {
             *state.menu.borrow_mut() = Some(menu);
+        }
+        let weak = Rc::downgrade(&state);
+        if let Ok(preview) = PreviewWindow::new(&compositor, Rc::clone(&painter), Rc::clone(&text), move |action| {
+            if let Some(st) = weak.upgrade() {
+                st.dispatch(BarEvent::MenuPick(action));
+            }
+        }) {
+            *state.preview.borrow_mut() = Some(preview);
         }
         if let Ok(tip) = Tooltip::new(&compositor, painter, text) {
             *state.tooltip.borrow_mut() = Some(tip);
@@ -460,6 +492,7 @@ impl BarWindow {
         *self.state.view.borrow_mut() = view;
         self.state.apply_layout_and_paint(layout_changed)?;
         self.state.refresh_control_if_open();
+        self.state.refresh_preview();
         Ok(())
     }
 
@@ -531,6 +564,7 @@ impl BarWindow {
     pub fn toggle_start(&self, finder: bool) -> bool {
         let st = &self.state;
         st.hide_tip();
+        st.hide_preview();
         if let Some(menu) = st.menu.borrow().as_ref() {
             menu.hide();
         }
@@ -575,6 +609,7 @@ impl BarWindow {
     pub fn toggle_control(&self, panel: Panel) {
         let st = &self.state;
         st.hide_tip();
+        st.hide_preview();
         if let Some(menu) = st.menu.borrow().as_ref() {
             menu.hide();
         }
@@ -611,6 +646,7 @@ impl BarWindow {
     pub fn close_panels(&self) {
         let st = &self.state;
         st.hide_tip();
+        st.hide_preview();
         if let Some(menu) = st.menu.borrow().as_ref() {
             menu.hide();
         }
@@ -624,6 +660,18 @@ impl BarWindow {
 
     pub fn is_panel_open(&self, panel: Panel) -> bool {
         self.state.control_center.borrow().as_ref().is_some_and(|cc| cc.is_open(panel))
+    }
+
+    /// Bấm vào nút có nhiều cửa sổ: mở bảng ảnh, bấm lần nữa thì đóng. `false` nếu nhiều quá không xếp vừa.
+    pub fn toggle_preview(&self, target: HitTarget) -> bool {
+        let st = &self.state;
+        if st.preview_shows(target) && st.preview_clicked.get() {
+            st.hide_preview();
+            return true;
+        }
+        let shown = st.show_preview(target);
+        st.preview_clicked.set(shown);
+        shown
     }
 
     /// Mở menu thẳng hàng với một nút trên thanh; bấm lại nút đó sẽ đóng menu.
@@ -645,6 +693,7 @@ impl BarWindow {
         let st = &self.state;
         st.menu_owner.set(None);
         st.hide_tip();
+        st.hide_preview();
         if let Some(sm) = st.start_menu.borrow().as_ref() {
             sm.hide();
         }
@@ -700,6 +749,7 @@ impl Drop for BarWindow {
         self.state.start_menu.borrow_mut().take();
         self.state.menu.borrow_mut().take();
         self.state.tooltip.borrow_mut().take();
+        self.state.preview.borrow_mut().take();
         let _ = self
             .state
             .brush
@@ -783,10 +833,131 @@ impl BarState {
         }
     }
 
+    fn hide_preview(&self) {
+        self.preview_clicked.set(false);
+        // SAFETY: Dừng nhịp theo dõi của cửa sổ này.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd.get()), TIMER_PREVIEW);
+        }
+        if let Some(preview) = self.preview.borrow().as_ref() {
+            preview.hide();
+        }
+    }
+
+    fn window_count(&self, target: HitTarget) -> usize {
+        let HitTarget::App(i) = target else {
+            return 0;
+        };
+        self.view.borrow().apps.get(i).map_or(0, |g| g.windows.len())
+    }
+
+    fn preview_open(&self) -> bool {
+        self.preview.borrow().as_ref().is_some_and(PreviewWindow::is_visible)
+    }
+
+    /// Bảng ảnh đang mở là của nút `target`.
+    fn preview_shows(&self, target: HitTarget) -> bool {
+        let HitTarget::App(i) = target else {
+            return false;
+        };
+        let main = self.view.borrow().apps.get(i).map(|g| g.main().hwnd);
+        main.is_some_and(|h| self.preview.borrow().as_ref().is_some_and(|p| p.shows(h)))
+    }
+
+    /// Mở (hoặc chuyển) bảng ảnh sang các cửa sổ của nút `target`.
+    fn show_preview(&self, target: HitTarget) -> bool {
+        let HitTarget::App(i) = target else {
+            return false;
+        };
+        let view = self.view.borrow();
+        let (Some(group), Some(rect)) = (view.apps.get(i), target_rect(&self.layout.borrow(), target)) else {
+            return false;
+        };
+        let p = self.placement.get();
+        let scale = valid_scale(p.scale);
+        let bar_rect = self.phys_rect.get();
+        let (anchor_y, above) = match view.config.edge {
+            Edge::Top => (bar_rect.1 + bar_rect.3, false),
+            Edge::Bottom => (bar_rect.1, true),
+        };
+        let place = PreviewPlace {
+            center_x: bar_rect.0 + ((rect.x + rect.w * 0.5) * scale).round() as i32,
+            anchor_y,
+            above,
+            mon: (p.mon_x, p.mon_y, p.mon_w, p.mon_h),
+            style: StartStyle {
+                palette: view.palette,
+                radius: view.config.radius * 2.0,
+                show_border: view.config.show_border,
+                glass_on: self.glass_applied.get(),
+                blur_sigma: view.config.glass_blur * scale,
+                scale,
+                smooth_motion: view.config.smooth_motion,
+            },
+        };
+        let shown = self.preview.borrow().as_ref().is_some_and(|w| {
+            w.show(preview_items(group, &view.apps, &view.snaps), place)
+        });
+        if shown {
+            self.preview_away.set(0);
+            // SAFETY: Theo dõi con trỏ trong lúc bảng mở; dừng trong `hide_preview`.
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd.get()), TIMER_PREVIEW, PREVIEW_CHECK_MS, None);
+            }
+        }
+        shown
+    }
+
+    fn refresh_preview(&self) {
+        let preview = self.preview.borrow();
+        let Some(preview) = preview.as_ref().filter(|p| p.is_visible()) else {
+            return;
+        };
+        let view = self.view.borrow();
+        let group = view.apps.iter().find(|g| g.windows.iter().any(|w| preview.shows(w.hwnd)));
+        let mut at = POINT::default();
+        // SAFETY: `at` nằm trên stack.
+        let held = unsafe { GetCursorPos(&mut at) }.is_ok() && preview.holds(at);
+        let items = group.map(|g| preview_items(g, &view.apps, &view.snaps)).unwrap_or_default();
+        if preview.refresh(items) && held {
+            self.preview_rest.set(Some(at));
+        }
+    }
+
+    /// Đóng bảng ảnh khi con trỏ đã rời cả bảng lẫn nút của nó một lúc.
+    fn check_preview(&self) {
+        let mut at = POINT::default();
+        // SAFETY: `at` nằm trên stack.
+        let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+        let r = self.phys_rect.get();
+        let on_bar = (r.0..r.0 + r.2).contains(&at.x) && (r.1..r.1 + r.3).contains(&at.y);
+        let on_owner = on_bar && self.preview_shows(self.hit(at.x - r.0, at.y - r.1));
+        let inside = self.preview.borrow().as_ref().is_some_and(|p| p.holds(at));
+        let resting = self.preview_rest.get() == Some(at);
+        if !resting {
+            self.preview_rest.set(None);
+        }
+        let away = if known && (on_owner || resting || (inside && !on_bar)) { 0 } else { self.preview_away.get() + 1 };
+        self.preview_away.set(away);
+        if away >= PREVIEW_AWAY || !self.preview_open() {
+            self.hide_preview();
+        }
+    }
+
     fn show_tip_if_pending(&self) {
         let Some(target) = self.tip_target.get() else {
             return;
         };
+        if matches!(target, HitTarget::App(_)) {
+            // Chia màn hình bằng phím không báo sự kiện nào: đọc lại danh sách ngay trước khi hiện.
+            self.dispatch(BarEvent::PreviewOpening);
+        }
+        if self.show_preview(target) {
+            self.preview_clicked.set(false);
+            return;
+        }
+        // Tên của nút khác không được đè lên bảng ảnh sắp đóng.
+        self.hide_preview();
         let view = self.view.borrow();
         let layout = self.layout.borrow();
         let (Some(label), Some(rect)) = (tip_text(&view, target), target_rect(&layout, target)) else {
@@ -1123,6 +1294,7 @@ impl BarState {
             return false;
         }
         self.hide_tip();
+        self.hide_preview();
         let nearest = {
             let layout = self.layout.borrow();
             let left = x as f32 / scale - d.grab;
@@ -1601,6 +1773,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             state.show_tip_if_pending();
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_PREVIEW => {
+            state.check_preview();
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == TIMER_REHIDE => {
             // SAFETY: Huỷ one-shot timer rồi thử ẩn lại taskbar Windows.
             unsafe {
@@ -1639,14 +1815,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 state.tip_muted.set(None);
             }
             let quiet = menu_open || state.tip_muted.get().is_some();
-            let want_tip = (hit != HitTarget::Empty && !quiet).then_some(hit);
+            let previewing = state.preview_open();
+            let own = previewing && state.preview_shows(hit);
+            let want_tip = (hit != HitTarget::Empty && !quiet && !own).then_some(hit);
             if want_tip != state.tip_target.get() {
                 state.hide_tip();
                 if want_tip.is_some() {
                     state.tip_target.set(want_tip);
                     // SAFETY: Hẹn tooltip sau 420 ms đứng yên trên một nút.
                     unsafe {
-                        let _ = SetTimer(Some(hwnd), TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
+                        let delay = if previewing { PREVIEW_SWITCH_MS } else { TOOLTIP_DELAY_MS };
+                        let _ = SetTimer(Some(hwnd), TIMER_TOOLTIP, delay, None);
                     }
                 }
             }
@@ -1655,6 +1834,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.set(false);
+            state.tip_muted.set(None);
             state.hide_tip();
             state.dispatch(BarEvent::Hover(None));
             LRESULT(0)
@@ -1690,6 +1870,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let target = state.hit(x, y);
             state.tip_muted.set(Some(target));
             state.close_menu();
+            // Nút của chính bảng ảnh có nhiều cửa sổ thì để `toggle_preview` quyết định.
+            if !(state.preview_shows(target) && state.window_count(target) > 1) {
+                state.hide_preview();
+            }
             state.dispatch(BarEvent::Click(target));
             state.menu_owner_settled();
             LRESULT(0)
@@ -1708,6 +1892,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let bar_r = state.phys_rect.get();
             let target = state.hit(x, y);
             state.tip_muted.set(Some(target));
+            state.hide_preview();
             state.dispatch(BarEvent::RightClick {
                 target,
                 screen_x: bar_r.0 + x,

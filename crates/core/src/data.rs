@@ -50,6 +50,16 @@ pub struct TrayIcon {
     pub promoted: bool,
 }
 
+/// Ô của Snap Layouts mà cửa sổ đang chiếm (điểm ảnh màn hình).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapSpot {
+    pub monitor: isize,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowEntry {
     pub hwnd: isize,
@@ -59,6 +69,7 @@ pub struct WindowEntry {
     pub icon: Option<Pic>,
     pub active: bool,
     pub minimized: bool,
+    pub snap: Option<SnapSpot>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -127,6 +138,8 @@ pub struct StatusSnapshot {
 pub enum MenuAction {
     // Menu chuột phải vào ứng dụng
     AppActivate(isize),
+    /// Đưa lên cả nhóm cửa sổ đang chia màn hình với cửa sổ này.
+    SnapActivate(isize),
     AppToggleMinMax(isize),
     AppMaximize(isize),
     AppNewInstance(isize),

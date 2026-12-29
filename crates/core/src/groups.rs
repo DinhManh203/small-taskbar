@@ -153,6 +153,7 @@ mod tests {
             icon: None,
             active: false,
             minimized: false,
+            snap: None,
         }
     }
 

@@ -5,9 +5,10 @@ use std::cell::Cell;
 use std::mem::size_of;
 use std::path::Path;
 
-use taskbar_core::data::WindowEntry;
+use taskbar_core::data::{SnapSpot, WindowEntry};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -27,12 +28,14 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
     GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
+    IsWindowArranged,
     IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
@@ -44,6 +47,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use crate::icons::IconCache;
 
 pub const WM_APP_APPS_CHANGED: u32 = WM_APP + 2;
+pub const WM_APP_RETURN_FOCUS: u32 = WM_APP + 13;
 
 thread_local! {
     static TARGET_HWND: Cell<isize> = const { Cell::new(0) };
@@ -64,6 +68,7 @@ impl AppWatcher {
         let ranges = [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
             (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
@@ -241,10 +246,24 @@ pub fn enumerate(icons: &mut IconCache, own_hwnds: &[isize]) -> Vec<WindowEntry>
             icon,
             active,
             minimized,
+            snap: snap_spot(hwnd, minimized),
         });
     }
     icons.prune(&live_ids);
     out
+}
+
+/// Ô Snap Layouts của cửa sổ; cửa sổ thu nhỏ không còn ở ô nào.
+fn snap_spot(hwnd: HWND, minimized: bool) -> Option<SnapSpot> {
+    let mut r = RECT::default();
+    // SAFETY: Chỉ đọc trạng thái cửa sổ; `r` nằm trên stack.
+    unsafe {
+        if minimized || !IsWindowArranged(hwnd).as_bool() || GetWindowRect(hwnd, &mut r).is_err() {
+            return None;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize;
+        Some(SnapSpot { monitor, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top })
+    }
 }
 
 fn is_taskbar_window(hwnd: HWND) -> bool {
@@ -427,6 +446,29 @@ pub fn activate(raw_hwnd: isize) {
     }
 }
 
+/// Đưa cả nhóm cửa sổ lên trước, `lead` nhận focus.
+///
+/// Windows chỉ cho đổi cửa sổ foreground một lần sau mỗi cú bấm, nên các cửa sổ còn lại được nâng lên bằng
+/// cách ghim trên cùng rồi bỏ ghim ngay. Không xếp chúng theo `lead`: File Explorer dùng chung một tiến
+/// trình nên `lead` có thể chưa kịp lên lúc đó, và chúng sẽ bị bỏ lại phía sau.
+pub fn activate_all(hwnds: &[isize], lead: isize) {
+    for hwnd in hwnds.iter().filter(|&&h| h != lead).map(|&h| HWND(h as *mut _)) {
+        // SAFETY: Chỉ đổi trạng thái và thứ tự cửa sổ; handle đã đóng thì các lời gọi báo lỗi và được bỏ qua.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            // Cửa sổ vốn luôn nằm trên cùng thì đã ở trước, không được làm mất trạng thái đó.
+            if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+    activate(lead);
+}
+
 pub fn toggle_min_max(raw_hwnd: isize) {
     let hwnd = HWND(raw_hwnd as *mut _);
     // SAFETY: Thu nhỏ nếu đang hiện, khôi phục nếu đang thu nhỏ.
@@ -500,7 +542,7 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
 }
 
 /// Ứng dụng đang dùng chạy quyền quản trị. Khi đó Windows chặn phím giả lập và lệnh mở bảng của ta.
-pub(crate) fn foreground_is_elevated() -> bool {
+pub fn foreground_is_elevated() -> bool {
     let mut pid = 0u32;
     let mut info = TOKEN_ELEVATION::default();
     // SAFETY: Bộ đệm đúng kích thước; mọi handle mở được đều đóng.
@@ -518,6 +560,32 @@ pub(crate) fn foreground_is_elevated() -> bool {
         let _ = CloseHandle(process);
     }
     info.TokenIsElevated != 0
+}
+
+/// Bảng của thanh vừa đóng khiến Windows chuyển focus sang chính thanh (`WM_ACTIVATE` của `bar`): hẹn trả
+/// lại cho ứng dụng sau khi việc chuyển này xong.
+pub fn bar_activated_by_panel(bar: HWND, msg: u32, wp: usize, lp: isize) {
+    if msg != WM_ACTIVATE || wp & 0xFFFF == WA_INACTIVE as usize || lp == 0 {
+        return;
+    }
+    let mut pid = 0u32;
+    // SAFETY: Chỉ truy vấn chủ của cửa sổ vừa mất focus rồi gửi thông điệp cho chính ta.
+    unsafe {
+        GetWindowThreadProcessId(HWND(lp as *mut _), Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            let _ = PostMessageW(Some(bar), WM_APP_RETURN_FOCUS, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Focus còn kẹt ở thanh thì trả cho cửa sổ dùng gần nhất.
+pub fn return_focus_from(bar: HWND) {
+    // SAFETY: Chỉ truy vấn cửa sổ foreground.
+    let stuck = unsafe { GetForegroundWindow() } == bar;
+    // Bấm phím Win lần nữa lúc bảng đang mờ đi: trả focus bây giờ thì hook không thấy lúc nhả phím.
+    if stuck && !hotkeys::win_key_holds_focus(LAST_FOREIGN_FG.get()) {
+        focus_last_window();
+    }
 }
 
 /// Trả focus cho cửa sổ dùng gần nhất, không còn cửa sổ nào thì về desktop.

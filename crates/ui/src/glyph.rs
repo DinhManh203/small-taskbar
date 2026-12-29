@@ -23,6 +23,7 @@ pub const CHECK: &str = "\u{E73E}";
 pub const BACK: &str = "\u{E72B}";
 pub const VIEW: &str = "\u{E7B3}";
 pub const HIDE: &str = "\u{ED1A}";
+pub const CLOSE: &str = "\u{E8BB}";
 pub const CHEVRON_UP: &str = "\u{E70E}";
 pub const CHEVRON_DOWN: &str = "\u{E70D}";
 pub const CHEVRON: &str = "\u{E76C}";

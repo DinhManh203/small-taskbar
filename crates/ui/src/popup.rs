@@ -56,7 +56,7 @@ fn d2d_color(c: Color) -> D2D1_COLOR_F {
     }
 }
 
-fn solid(rt: &ID2D1RenderTarget, c: Color) -> Option<ID2D1Brush> {
+pub(crate) fn solid(rt: &ID2D1RenderTarget, c: Color) -> Option<ID2D1Brush> {
     // SAFETY: `rt` đang trong `BeginDraw`.
     unsafe { rt.CreateSolidColorBrush(&d2d_color(c), None).ok().map(Into::into) }
 }
@@ -90,27 +90,27 @@ fn ensure_classes() -> HINSTANCE {
     }
 }
 
-struct VisualStack {
+pub(crate) struct VisualStack {
     hwnd: HWND,
     _target: DesktopWindowTarget,
-    root: ContainerVisual,
+    pub(crate) root: ContainerVisual,
     clip_geom: CompositionRoundedRectangleGeometry,
     clip: CompositionGeometricClip,
     glass_visual: SpriteVisual,
     content_visual: SpriteVisual,
     brush: CompositionSurfaceBrush,
-    surface: RefCell<Option<CompositionDrawingSurface>>,
+    pub(crate) surface: RefCell<Option<CompositionDrawingSurface>>,
     glass_brush: RefCell<Option<GlassBrush>>,
 }
 
-struct GlassStyle {
-    radius_px: f32,
-    enabled: bool,
-    blur_sigma: f32,
+pub(crate) struct GlassStyle {
+    pub(crate) radius_px: f32,
+    pub(crate) enabled: bool,
+    pub(crate) blur_sigma: f32,
 }
 
 impl VisualStack {
-    fn new(comp: &Compositor, hwnd: HWND) -> windows::core::Result<Self> {
+    pub(crate) fn new(comp: &Compositor, hwnd: HWND) -> windows::core::Result<Self> {
         let interop: ICompositorDesktopInterop = comp.cast()?;
         // SAFETY: `hwnd` thuộc cùng luồng STA đã có `DispatcherQueueController`.
         let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
@@ -141,7 +141,7 @@ impl VisualStack {
         })
     }
 
-    fn sync_size_and_glass(
+    pub(crate) fn sync_size_and_glass(
         &self,
         comp: &Compositor,
         hwnd: HWND,
@@ -196,7 +196,7 @@ impl VisualStack {
         Ok(())
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let _ = self
             .brush
             .SetSurface(None::<&windows::UI::Composition::ICompositionSurface>);

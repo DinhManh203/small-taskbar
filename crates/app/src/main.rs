@@ -216,6 +216,7 @@ fn to_view(st: &AppState) -> BarView {
         time: st.time_text.clone(),
         date: st.date_text.clone(),
         apps: st.apps.clone(),
+        snaps: st.snaps.groups.clone(),
         status: st.status,
         metrics: st.metrics,
         quick: st.quick,
@@ -519,10 +520,15 @@ fn start() -> windows::core::Result<()> {
         })
     };
     let tend_shell_cb = Rc::clone(&tend_shell);
+    let apps_cb = Rc::clone(&refresh_apps);
 
     let bar = Rc::new(BarWindow::new(current_placement.get(), initial_view, move |event| {
         let glass_ok = taskbar_ui::glass::is_supported();
         match event {
+            BarEvent::PreviewOpening => {
+                apps_cb();
+                None
+            }
             BarEvent::Tick => {
                 let now = clock::now();
                 let (next_ms, upd) = {
@@ -624,9 +630,13 @@ fn start() -> windows::core::Result<()> {
                         let group = st_cb.borrow().apps.get(i).cloned();
                         match group {
                             Some(g) if g.windows.len() > 1 => {
-                                if let Some(win) = win_cb.borrow().as_ref() {
+                                if let Some(win) = win_cb.borrow().as_ref()
+                                    && !win.toggle_preview(target)
+                                {
                                     win.show_menu_for(target, AppState::window_menu(&[g]));
                                 }
+                                // Vừa chia màn hình xong thì bảng đang mở có thêm ô của cả nhóm.
+                                apps_cb();
                             }
                             Some(g) => apps::activate_or_toggle(g.main().hwnd),
                             None => {}
@@ -709,6 +719,11 @@ fn start() -> windows::core::Result<()> {
             BarEvent::MenuPick(cmd) => {
                 match cmd {
                     MenuAction::AppActivate(h) => apps::activate(h),
+                    MenuAction::SnapActivate(h) => {
+                        let group = st_cb.borrow().snaps.groups.iter().find(|g| g.contains(h)).cloned();
+                        let hwnds: Vec<isize> = group.iter().flat_map(|g| &g.members).map(|m| m.0).collect();
+                        apps::activate_all(&hwnds, h);
+                    }
                     MenuAction::AppToggleMinMax(h) => apps::toggle_min_max(h),
                     MenuAction::AppMaximize(h) => apps::maximize(h),
                     MenuAction::AppNewInstance(h) => apps::launch_new_instance(h),
@@ -808,6 +823,8 @@ fn start() -> windows::core::Result<()> {
 
     let raw_sync = Rc::clone(&sync_appbar);
     let raw_apps = Rc::clone(&refresh_apps);
+    let raw_hotkeys = Rc::clone(&hotkeys);
+    let raw_bar = bar.hwnd();
     let raw_state = Rc::clone(&state);
     let raw_repaint = Rc::clone(&repaint_bar);
     let raw_hider = Rc::clone(&hider_slot);
@@ -817,6 +834,7 @@ fn start() -> windows::core::Result<()> {
     let raw_pages = Arc::clone(&page_slot);
     let raw_tray = Rc::clone(&tray_slot);
     bar.set_raw_handler(move |msg, wp, lp| {
+        apps::bar_activated_by_panel(raw_bar, msg, wp, lp);
         if AppBar::is_pos_changed(msg, wp) || msg == WM_APP_RESYNC {
             raw_sync(false);
             true
@@ -848,6 +866,14 @@ fn start() -> windows::core::Result<()> {
             // Windows 11 có thể tự hiện lại `Shell_TrayWnd` khi mở Start menu.
             tend_shell();
             raw_apps();
+            // Đang chơi game toàn màn hình thì không giành focus.
+            let fullscreen = raw_state.borrow().fullscreen;
+            raw_hotkeys.cover_elevated(!fullscreen && apps::foreground_is_elevated());
+            true
+        } else if msg == apps::WM_APP_RETURN_FOCUS {
+            apps::return_focus_from(raw_bar);
+            true
+        } else if raw_hotkeys.on_win_hotkey(msg, wp) {
             true
         } else if msg == hotkeys::WM_APP_START_KEY {
             let finder = wp == 1;

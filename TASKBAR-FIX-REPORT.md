@@ -80,7 +80,8 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 
 ## Còn tồn tại
 
-- Khi cửa sổ quyền quản trị đang ở trước, Windows không cho thanh thấy phím Windows và Win+S. Thanh chờ bảng gốc bật lên, đóng nó rồi mở bảng của mình sau khoảng 0,3–0,4 giây, nên có thể thấy bảng gốc chớp qua.
+- Khi cửa sổ quyền quản trị (Task Manager) đang ở trước, thanh nhận phím Windows qua phím nóng và giữ focus trong lúc phím được nhấn, nên Start gốc không bật lên; `Win+S` cũng vậy. Khi ứng dụng quyền quản trị chạy toàn màn hình thì thanh không giành focus, bảng gốc vẫn có thể chớp qua rồi được thay.
 - Chuông chưa hiện số thông báo chưa đọc.
 - Win+B và Win+T không điều khiển được thanh mới bằng bàn phím.
-- Chưa có ảnh xem trước cửa sổ, danh sách mở nhanh và nhấp nháy khi ứng dụng cần chú ý.
+- Chưa có danh sách mở nhanh và nhấp nháy khi ứng dụng cần chú ý.
+- Ảnh của nhóm chia màn hình do thanh tự ghép từ các cửa sổ đang ghim, vì Windows không cho đọc nhóm của nó; ghim một cửa sổ khác vào cùng chỗ thì nhóm cũ được thay bằng nhóm mới.

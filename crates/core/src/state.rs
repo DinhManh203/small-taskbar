@@ -4,6 +4,7 @@ use crate::clock::LocalTime;
 use crate::color::{Palette, ThemeMode, WallpaperTint};
 use crate::config::{Config, Edge};
 use crate::data::{MenuAction, MenuItem, QuickStatus, StatusSnapshot, SystemMetrics, TrayIcon, WindowEntry};
+use crate::gadgets::Gadget;
 use crate::groups::{AppArranger, AppGroup};
 use crate::layout::HitTarget;
 
@@ -18,9 +19,13 @@ pub struct AppState {
     pub status: StatusSnapshot,
     pub metrics: SystemMetrics,
     pub quick: QuickStatus,
+    /// Pin thiết bị không dây từ BatteryHub.
+    pub gadgets: Vec<Gadget>,
     tray: Vec<TrayIcon>,
     /// Bảng icon khay sau mũi tên đang mở.
     pub tray_open: bool,
+    /// Mép trái và phải (điểm ảnh màn hình) của ô Search gốc đang nằm ở chỗ dock.
+    pub search_box: Option<(i32, i32)>,
     pub wallpaper_tint: Option<WallpaperTint>,
     pub glass_active: bool,
     pub fullscreen: bool,
@@ -37,8 +42,10 @@ pub enum Action {
     SetStatus(StatusSnapshot),
     SetMetrics(SystemMetrics),
     SetQuick(QuickStatus),
+    SetGadgets(Vec<Gadget>),
     SetTray(Vec<TrayIcon>),
     SetTrayOpen(bool),
+    SetSearchBox(Option<(i32, i32)>),
     SetWallpaperTint(Option<WallpaperTint>),
     SetGlassAvailable(bool),
     SetFullscreen(bool),
@@ -73,8 +80,10 @@ impl AppState {
             status: StatusSnapshot::default(),
             metrics: SystemMetrics::default(),
             quick: QuickStatus::default(),
+            gadgets: Vec::new(),
             tray: Vec::new(),
             tray_open: false,
+            search_box: None,
             wallpaper_tint: None,
             glass_active,
             fullscreen: false,
@@ -96,8 +105,15 @@ impl AppState {
     }
 
     /// Icon khay hiện thẳng trên thanh (`promoted`) hoặc nằm trong bảng sau mũi tên.
+    /// Icon của thiết bị đã có thẻ pin bên trái thì bỏ qua để không hiện hai lần.
     pub fn tray_icons(&self, promoted: bool) -> Vec<TrayIcon> {
-        self.tray.iter().filter(|t| t.promoted == promoted).cloned().collect()
+        let on_chip = |t: &TrayIcon| self.gadgets.iter().any(|g| t.title() == g.name);
+        self.tray.iter().filter(|t| t.promoted == promoted && !on_chip(t)).cloned().collect()
+    }
+
+    /// Icon khay có dòng đầu chú thích là `title`, ví dụ icon của BatteryHub cho một thiết bị.
+    pub fn tray_id_titled(&self, title: &str) -> Option<u32> {
+        self.tray.iter().find(|t| t.title() == title).map(|t| t.id)
     }
 
     /// Xếp lại dock từ các cửa sổ đang có sau khi đổi `group_windows` hoặc kéo nút.
@@ -157,6 +173,11 @@ impl AppState {
                 self.quick = quick;
                 Update { repaint: changed, ..Default::default() }
             }
+            Action::SetGadgets(list) => {
+                let changed = self.gadgets != list;
+                self.gadgets = list;
+                Update { repaint: changed, ..Default::default() }
+            }
             Action::SetTray(tray) => {
                 let changed = self.tray != tray;
                 self.tray = tray;
@@ -164,6 +185,10 @@ impl AppState {
             }
             Action::SetTrayOpen(open) => {
                 let changed = std::mem::replace(&mut self.tray_open, open) != open;
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetSearchBox(area) => {
+                let changed = std::mem::replace(&mut self.search_box, area) != area;
                 Update { repaint: changed, ..Default::default() }
             }
             Action::SetWallpaperTint(tint) => {
@@ -207,7 +232,9 @@ impl AppState {
                     || (self.config.height - cfg.height).abs() > 0.01
                     || (self.config.gap - cfg.gap).abs() > 0.01
                     || (self.config.apron - cfg.apron).abs() > 0.01;
-                let shell = |c: &Config| (c.show_tray, c.enable_hotkeys, c.custom_start_menu);
+                let shell = |c: &Config| {
+                    (c.show_tray, c.enable_hotkeys, c.custom_start_menu, c.shell_buttons)
+                };
                 let sync_shell = shell(&self.config) != shell(&cfg);
                 let relayout = sync_appbar
                     || self.config.full_width != cfg.full_width
@@ -296,6 +323,10 @@ impl AppState {
                         ..Default::default()
                     }
                 }
+                MenuAction::ToggleShellButtons => {
+                    self.config.shell_buttons = !self.config.shell_buttons;
+                    Update { sync_shell: true, repaint: true, relayout: true, save_config: true, ..Default::default() }
+                }
                 MenuAction::Exit => Update { exit: true, ..Default::default() },
                 _ => Update::default(),
             },
@@ -315,6 +346,7 @@ impl AppState {
         let move_to = if c.edge == Edge::Top { "Chuyển xuống mép dưới" } else { "Chuyển lên mép trên" };
         vec![
             item("Khởi động cùng Windows", Some(autostart), false, MenuAction::ToggleAutostart),
+            item("Nút Tìm kiếm, Thông báo", Some(c.shell_buttons), false, MenuAction::ToggleShellButtons),
             item("Gom cửa sổ cùng ứng dụng", Some(c.group_windows), true, MenuAction::ToggleGroupWindows),
             item("CPU / RAM", Some(c.show_sys_chip), false, MenuAction::ToggleSysChip),
             item("Giây trên đồng hồ", Some(c.show_seconds), false, MenuAction::ToggleSeconds),
@@ -326,6 +358,25 @@ impl AppState {
             item("Tải lại cấu hình", None, false, MenuAction::ReloadConfig),
             item("Thoát và trả lại taskbar", None, true, MenuAction::Exit),
         ]
+    }
+
+    /// Menu chuột phải của cụm mạng, âm lượng, pin.
+    pub fn quick_menu() -> Vec<MenuItem> {
+        links(&[
+            ("Quick Settings của Windows", "ms-actioncenter:controlcenter/&showFooter=true"),
+            ("Cài đặt mạng", "ms-settings:network-status"),
+            ("Cài đặt âm thanh", "ms-settings:sound"),
+            ("Cài đặt nguồn và pin", "ms-settings:powersleep"),
+        ])
+    }
+
+    /// Menu chuột phải của đồng hồ và nút thông báo.
+    pub fn clock_menu() -> Vec<MenuItem> {
+        links(&[
+            ("Trung tâm thông báo", "ms-actioncenter:"),
+            ("Chỉnh ngày và giờ", "ms-settings:dateandtime"),
+            ("Cài đặt thông báo", "ms-settings:notifications"),
+        ])
     }
 
     /// Menu chuột phải của một nút trên dock. Nhóm nhiều cửa sổ chỉ có các lệnh nói rõ áp vào đâu.
@@ -363,6 +414,18 @@ impl AppState {
     pub fn window_menu(groups: &[AppGroup]) -> Vec<MenuItem> {
         groups.iter().flat_map(window_items).collect()
     }
+}
+
+/// Mục đầu mở bảng gốc của Windows, các mục sau mở trang cài đặt.
+fn links(list: &[(&str, &'static str)]) -> Vec<MenuItem> {
+    let item = |(i, &(label, uri)): (usize, &(&str, &'static str))| MenuItem {
+        label: label.into(),
+        checked: None,
+        danger: false,
+        separator_before: i == 1,
+        action: MenuAction::OpenUri(uri),
+    };
+    list.iter().enumerate().map(item).collect()
 }
 
 fn window_items(group: &AppGroup) -> impl Iterator<Item = MenuItem> + '_ {
@@ -438,6 +501,8 @@ mod tests {
         assert!(st.on(Action::ApplyConfig(no_tray), true).sync_shell);
         assert!(st.on(Action::ApplyConfig(Config::default()), true).sync_shell);
         assert!(!st.on(Action::ApplyConfig(Config::default()), true).sync_shell);
+        let toggled = st.on(Action::MenuCommand(MenuAction::ToggleShellButtons), true);
+        assert!(toggled.sync_shell && toggled.save_config && !st.config.shell_buttons);
     }
 
     #[test]
@@ -450,5 +515,21 @@ mod tests {
         st.on(Action::MenuCommand(MenuAction::CycleTheme), true);
         assert_eq!(st.config.theme, ThemeMode::Solid);
         assert!(!st.glass_active);
+    }
+
+    #[test]
+    fn device_with_a_battery_chip_leaves_the_tray() {
+        let icon = |id, tip: &str| TrayIcon { id, tip: tip.into(), icon: None, promoted: false };
+        let mut st = AppState::new(Config::default(), sample(10, 0), true);
+        st.on(Action::SetTray(vec![icon(1, "Chuột X\n82%, Last reading: just now"), icon(2, "Zalo")]), true);
+        let shown = |st: &AppState| st.tray_icons(false).iter().map(|t| t.id).collect::<Vec<_>>();
+        assert_eq!(shown(&st), [1, 2]);
+
+        st.on(Action::SetGadgets(vec![Gadget { name: "Chuột X".into(), percent: 82, ..Default::default() }]), true);
+        assert_eq!(shown(&st), [2]);
+        assert_eq!(st.tray_id_titled("Chuột X"), Some(1));
+
+        st.on(Action::SetGadgets(Vec::new()), true);
+        assert_eq!(shown(&st), [1, 2]);
     }
 }

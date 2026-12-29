@@ -316,11 +316,9 @@ pub fn run_power(kind: PowerKind) {
     }
 }
 
-pub fn username() -> String {
-    std::env::var("USERNAME")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "User".to_string())
+/// Đăng xuất bình thường: ứng dụng còn việc chưa lưu vẫn được hỏi.
+pub fn sign_out() {
+    let _ = Command::new("shutdown").arg("/l").spawn();
 }
 
 #[cfg(test)]

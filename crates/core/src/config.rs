@@ -58,6 +58,8 @@ pub struct Config {
     pub app_labels: bool,
     /// Hiện icon ứng dụng chạy nền (khay hệ thống) ở góc phải.
     pub show_tray: bool,
+    /// Hiện nút Tìm kiếm và nút Thông báo.
+    pub shell_buttons: bool,
     /// Chế độ nền giao diện. Mặc định `Translucent` (kính mờ trong suốt).
     pub theme: ThemeMode,
     /// Độ mờ Gaussian Blur (DIP) cho nền Translucent (`1.0..=48.0`).
@@ -68,7 +70,7 @@ pub struct Config {
     pub follow_wallpaper_accent: bool,
     /// Phím tắt toàn cục `Win+1..9`.
     pub enable_hotkeys: bool,
-    /// Dùng Start Menu riêng của TaskbarUI (bo góc 4 px, không viền, Translucent).
+    /// Nút Start và phím Windows mở Start Menu riêng của TaskbarUI (bo góc 4 px, không viền, Translucent).
     pub custom_start_menu: bool,
     /// Lưới Start hiện mọi ứng dụng trên máy; tắt thì chỉ hiện ứng dụng có sẵn của Windows. Tìm kiếm luôn thấy mọi ứng dụng.
     pub start_all_apps: bool,
@@ -94,6 +96,7 @@ impl Default for Config {
             group_windows: true,
             app_labels: false,
             show_tray: true,
+            shell_buttons: true,
             theme: ThemeMode::Translucent,
             glass_blur: 20.0,
             glass_opacity: 0.56,
@@ -173,6 +176,7 @@ impl Config {
                 ("bar", "group_windows") => parse_bool(val, &mut cfg.group_windows),
                 ("bar", "app_labels") => parse_bool(val, &mut cfg.app_labels),
                 ("bar", "show_tray") => parse_bool(val, &mut cfg.show_tray),
+                ("bar", "shell_buttons") => parse_bool(val, &mut cfg.shell_buttons),
                 ("behavior", "start_all_apps") => parse_bool(val, &mut cfg.start_all_apps),
                 ("theme", "mode") | ("appearance", "theme") => {
                     if let Some(t) = ThemeMode::parse(val) {
@@ -212,6 +216,7 @@ impl Config {
              group_windows = {}\n\
              app_labels = {}\n\
              show_tray = {}\n\
+             shell_buttons = {}\n\
              \n\
              [theme]\n\
              # translucent | solid | wallpaper\n\
@@ -240,6 +245,7 @@ impl Config {
             self.group_windows,
             self.app_labels,
             self.show_tray,
+            self.shell_buttons,
             self.theme.key(),
             self.glass_blur,
             self.glass_opacity,
@@ -304,6 +310,7 @@ mod tests {
             group_windows: false,
             app_labels: true,
             show_tray: false,
+            shell_buttons: false,
             start_all_apps: true,
             theme: ThemeMode::Translucent,
             glass_blur: 24.0,

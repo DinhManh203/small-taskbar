@@ -1,19 +1,19 @@
 //! Hook phím tắt toàn cục nhẹ:
-//! - Chặn phím **Win đơn** (không kèm phím nào khác) để mở Start Menu riêng của TaskbarUI mà không bật taskbar gốc.
+//! - Phím **Win đơn** mở Start Menu riêng của TaskbarUI.
+//! - `Win+S` mở bảng tìm kiếm của TaskbarUI.
 //! - Mọi tổ hợp `Win+E`, `Win+R`, `Win+D`, `Win+L`, `Win+Shift+S`, ... đi qua nguyên vẹn.
 //! - Hỗ trợ `Win+1..9` khi taskbar Windows đang ẩn.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
-    VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -22,17 +22,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const WM_APP_HOTKEY: u32 = WM_APP + 3;
+/// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm).
 pub const WM_APP_START_KEY: u32 = WM_APP + 5;
 
 /// Phím chưa có chức năng (giống Pilune): chèn để Windows coi như đã bấm tổ hợp và không mở Start gốc.
 const MASK_VK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-const TAP_LIMIT: Duration = Duration::from_millis(500);
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static NUMBER_KEYS: AtomicBool = AtomicBool::new(false);
 static START_KEY: AtomicBool = AtomicBool::new(false);
+static SEARCH_KEY: AtomicBool = AtomicBool::new(false);
+/// Phím S của `Win+S` còn đang giữ: bỏ qua các lần lặp để bảng không đóng mở liên tục.
+static SEARCH_HELD: AtomicBool = AtomicBool::new(false);
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
-static WIN_TAP: Mutex<Option<(u32, Instant, bool)>> = Mutex::new(None);
+/// Phím Win đang giữ và còn là bấm đơn hay không. Giữ lâu vẫn tính, như Windows.
+static WIN_TAP: Mutex<Option<(u32, bool)>> = Mutex::new(None);
 
 pub struct Hotkeys {
     thread: Option<JoinHandle<()>>,
@@ -76,6 +80,10 @@ impl Hotkeys {
         NUMBER_KEYS.store(numbers, Ordering::Release);
     }
 
+    pub fn set_search_key(&self, on: bool) {
+        SEARCH_KEY.store(on, Ordering::Release);
+    }
+
     pub fn set_start_key(&self, custom_start: bool) {
         START_KEY.store(custom_start, Ordering::Release);
     }
@@ -85,6 +93,7 @@ impl Drop for Hotkeys {
     fn drop(&mut self) {
         NUMBER_KEYS.store(false, Ordering::Release);
         START_KEY.store(false, Ordering::Release);
+        SEARCH_KEY.store(false, Ordering::Release);
         TARGET.store(0, Ordering::Release);
         if let Ok(mut g) = WIN_TAP.lock() {
             *g = None;
@@ -102,7 +111,18 @@ impl Drop for Hotkeys {
     }
 }
 
-fn send_mask_tap() {
+fn held(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: Đọc trạng thái phím không chặn luồng.
+    unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
+}
+
+fn notify(msg: u32, wparam: usize) -> bool {
+    let target = TARGET.load(Ordering::Acquire);
+    // SAFETY: `PostMessageW` không chặn hook.
+    target != 0 && unsafe { PostMessageW(Some(HWND(target as *mut _)), msg, WPARAM(wparam), LPARAM(0)) }.is_ok()
+}
+
+pub(crate) fn send_mask_tap() {
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -143,64 +163,54 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
         if !injected && is_win && START_KEY.load(Ordering::Acquire) {
             if is_down {
                 if let Ok(mut g) = WIN_TAP.lock()
-                    && g.is_none()
+                    // Lần nhả phím có thể bị mất (màn hình khoá, ứng dụng quyền quản trị), nên bấm mới thì tính lại.
+                    && (g.is_none() || !held(VIRTUAL_KEY(kbd.vkCode as u16)))
                 {
-                    *g = Some((kbd.vkCode, Instant::now(), true));
+                    *g = Some((kbd.vkCode, true));
                 }
             } else if is_up {
                 let fire = WIN_TAP
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take())
-                    .is_some_and(|(vk, at, solo)| vk == kbd.vkCode && solo && at.elapsed() <= TAP_LIMIT);
+                    .is_some_and(|(vk, solo)| vk == kbd.vkCode && solo);
                 if fire {
                     send_mask_tap();
-                    let target = TARGET.load(Ordering::Acquire);
-                    if target != 0 {
-                        // SAFETY: `PostMessageW` không chặn hook.
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(target as *mut _)),
-                                WM_APP_START_KEY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
-                    }
+                    notify(WM_APP_START_KEY, 0);
                 }
             }
         } else if !injected && is_down {
             if let Ok(mut g) = WIN_TAP.lock()
-                && let Some((_, _, solo)) = g.as_mut()
+                && let Some((_, solo)) = g.as_mut()
             {
                 *solo = false;
             }
+            let win_down = || held(VK_LWIN) || held(VK_RWIN);
             if NUMBER_KEYS.load(Ordering::Acquire)
                 && (b'1' as u32..=b'9' as u32).contains(&kbd.vkCode)
+                && win_down()
             {
-                // SAFETY: Đọc trạng thái phím Win vật lý không chặn luồng.
-                let win_down = unsafe {
-                    GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0
-                        || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0
-                };
-                if win_down {
-                    send_mask_tap();
-                    let target = TARGET.load(Ordering::Acquire);
-                    if target != 0 {
-                        let slot = (kbd.vkCode - b'1' as u32 + 1) as usize;
-                        // SAFETY: `PostMessageW` không chặn hook.
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(target as *mut _)),
-                                WM_APP_HOTKEY,
-                                WPARAM(slot),
-                                LPARAM(0),
-                            );
-                        }
-                        return LRESULT(1);
-                    }
+                send_mask_tap();
+                if notify(WM_APP_HOTKEY, (kbd.vkCode - b'1' as u32 + 1) as usize) {
+                    return LRESULT(1);
                 }
             }
+            // `Win+Shift+S` (chụp màn hình) và các tổ hợp khác vẫn là của Windows.
+            if SEARCH_KEY.load(Ordering::Acquire)
+                && kbd.vkCode == u32::from(VK_S.0)
+                && win_down()
+                && ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(held)
+            {
+                if SEARCH_HELD.swap(true, Ordering::AcqRel) {
+                    return LRESULT(1);
+                }
+                send_mask_tap();
+                if notify(WM_APP_START_KEY, 1) {
+                    return LRESULT(1);
+                }
+            }
+        } else if !injected && is_up && kbd.vkCode == u32::from(VK_S.0) {
+            SEARCH_HELD.store(false, Ordering::Release);
         }
     }
     // SAFETY: Chuyển tiếp mọi phím khác nguyên vẹn cho Windows.

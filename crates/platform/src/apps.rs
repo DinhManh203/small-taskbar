@@ -6,19 +6,20 @@ use std::mem::size_of;
 use std::path::Path;
 
 use taskbar_core::data::WindowEntry;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_D,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_D,
     VK_L, VK_LCONTROL, VK_LWIN,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -36,6 +37,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
 use crate::display::MonitorRect;
+use crate::{hotkeys, shell_ui};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use crate::icons::IconCache;
 
 pub const WM_APP_APPS_CHANGED: u32 = WM_APP + 2;
@@ -133,12 +138,15 @@ fn foreground_main_window() -> HWND {
         let fg = GetForegroundWindow();
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == GetCurrentProcessId() {
+        // Taskbar gốc đang ẩn cũng có thể nhận focus (Win+X, Win+B) nhưng không phải ứng dụng.
+        if pid == GetCurrentProcessId() || shell_ui::class_of(fg) == "Shell_TrayWnd" {
             return HWND(LAST_FOREIGN_FG.get() as *mut _);
         }
         let root = GetAncestor(fg, GA_ROOTOWNER);
         let main = if root.0.is_null() { fg } else { root };
-        LAST_FOREIGN_FG.set(main.0 as isize);
+        if !shell_ui::is_shell_class(&shell_ui::class_of(main)) {
+            LAST_FOREIGN_FG.set(main.0 as isize);
+        }
         main
     }
 }
@@ -295,6 +303,25 @@ pub(crate) fn process_exe_path(hwnd: HWND) -> Option<String> {
     exe_path(pid)
 }
 
+/// Mã tiến trình đang chạy có tên file `exe` (không phân biệt hoa thường).
+pub(crate) fn find_process(exe: &str) -> Option<u32> {
+    let mut found = None;
+    // SAFETY: Duyệt ảnh chụp danh sách tiến trình rồi đóng handle.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snap, &mut entry).is_ok();
+        while more && found.is_none() {
+            let end = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let same = String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(exe);
+            found = same.then_some(entry.th32ProcessID);
+            more = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
 /// Đường dẫn file chạy của một tiến trình.
 pub(crate) fn exe_path(pid: u32) -> Option<String> {
     if pid == 0 {
@@ -357,7 +384,7 @@ pub fn is_foreground_fullscreen(mon: MonitorRect, own_hwnds: &[isize]) -> bool {
         let mut class = [0u16; 64];
         let n = GetClassNameW(fg, &mut class) as usize;
         let cls = String::from_utf16_lossy(&class[..n]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") || shell_ui::is_overlay_class(&cls) {
             return false;
         }
         let mut r = RECT::default();
@@ -472,11 +499,41 @@ fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-pub fn open_start() {
-    let inputs = [key_input(VK_LWIN, false), key_input(VK_LWIN, true)];
-    // SAFETY: Gửi cặp nhấn/nhả `VK_LWIN` chuẩn qua `SendInput`.
+/// Ứng dụng đang dùng chạy quyền quản trị. Khi đó Windows chặn phím giả lập và lệnh mở bảng của ta.
+pub(crate) fn foreground_is_elevated() -> bool {
+    let mut pid = 0u32;
+    let mut info = TOKEN_ELEVATION::default();
+    // SAFETY: Bộ đệm đúng kích thước; mọi handle mở được đều đóng.
     unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut token = HANDLE::default();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token).is_ok() {
+            let size = size_of::<TOKEN_ELEVATION>() as u32;
+            let _ = GetTokenInformation(token, TokenElevation, Some((&raw mut info).cast()), size, &mut 0);
+            let _ = CloseHandle(token);
+        }
+        let _ = CloseHandle(process);
+    }
+    info.TokenIsElevated != 0
+}
+
+/// Trả focus cho cửa sổ dùng gần nhất, không còn cửa sổ nào thì về desktop.
+pub(crate) fn focus_last_window() {
+    let last = HWND(LAST_FOREIGN_FG.get() as *mut _);
+    // SAFETY: Chỉ kích hoạt cửa sổ còn tồn tại và đang hiện.
+    unsafe {
+        let usable = IsWindow(Some(last)).as_bool()
+            && IsWindowVisible(last).as_bool()
+            && !IsIconic(last).as_bool();
+        let target = if usable { last } else { GetShellWindow() };
+        if !SetForegroundWindow(target).as_bool() {
+            // Windows chỉ cho tiến trình vừa có thao tác phím đổi focus; phím này không có chức năng gì.
+            hotkeys::send_mask_tap();
+            let _ = SetForegroundWindow(target);
+        }
     }
 }
 
@@ -491,6 +548,22 @@ pub(crate) fn press_keys(keys: &[VIRTUAL_KEY]) {
     let up = keys.iter().rev().map(|&k| key_input(k, true));
     let inputs: Vec<INPUT> = down.chain(up).collect();
     // SAFETY: Gửi tổ hợp phím chuẩn qua `SendInput`.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+/// Gõ một đoạn chữ vào cửa sổ đang nhận phím.
+pub(crate) fn type_text(text: &str) {
+    let key = |unit: u16, up: bool| {
+        let mut input = key_input(VIRTUAL_KEY(0), up);
+        input.Anonymous.ki.wScan = unit;
+        // SAFETY: `key_input` luôn dựng nhánh bàn phím của union.
+        unsafe { input.Anonymous.ki.dwFlags |= KEYEVENTF_UNICODE };
+        input
+    };
+    let inputs: Vec<INPUT> = text.encode_utf16().flat_map(|u| [key(u, false), key(u, true)]).collect();
+    // SAFETY: Gửi các phím Unicode vừa dựng.
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }

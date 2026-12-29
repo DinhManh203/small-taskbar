@@ -39,6 +39,7 @@ pub struct AppBar {
     hwnd: HWND,
     registered: bool,
     last_band: Option<Band>,
+    edge: Option<Edge>,
     taskbar_created_msg: u32,
 }
 
@@ -56,6 +57,7 @@ impl AppBar {
             hwnd,
             registered: false,
             last_band: None,
+            edge: None,
             taskbar_created_msg,
         }
     }
@@ -100,6 +102,7 @@ impl AppBar {
     pub fn reregister(&mut self, monitor: MonitorRect, edge: Edge, reserved_px: i32) -> Option<Band> {
         self.registered = false;
         self.last_band = None;
+        self.edge = None;
         if !self.register() {
             let mut remove = self.base_data();
             call_shell(ABM_REMOVE, &mut remove);
@@ -111,6 +114,10 @@ impl AppBar {
     }
 
     pub fn reserve(&mut self, monitor: MonitorRect, edge: Edge, reserved_px: i32) -> Option<Band> {
+        // Explorer vẫn chừa mép cũ khi một AppBar đã đăng ký đổi mép, nên phải gỡ ra rồi đăng ký lại.
+        if self.edge.is_some_and(|e| e != edge) {
+            self.release();
+        }
         if !self.register() {
             return None;
         }
@@ -146,6 +153,7 @@ impl AppBar {
         }
         let band = Band::from_rect(data.rc);
         self.last_band = Some(band);
+        self.edge = Some(edge);
         Some(band)
     }
 
@@ -157,6 +165,7 @@ impl AppBar {
         call_shell(ABM_REMOVE, &mut data);
         self.registered = false;
         self.last_band = None;
+        self.edge = None;
     }
 }
 

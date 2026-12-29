@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -59,20 +59,6 @@ fn d2d_color(c: Color) -> D2D1_COLOR_F {
 fn solid(rt: &ID2D1RenderTarget, c: Color) -> Option<ID2D1Brush> {
     // SAFETY: `rt` đang trong `BeginDraw`.
     unsafe { rt.CreateSolidColorBrush(&d2d_color(c), None).ok().map(Into::into) }
-}
-
-fn apply_round_region(hwnd: HWND, phys_w: i32, phys_h: i32, radius_px: i32) {
-    // SAFETY: Khi `SetWindowRgn` thành công, Windows sở hữu `rgn`.
-    unsafe {
-        let rgn = if radius_px > 0 {
-            CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
-        } else {
-            CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
-        };
-        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
-            let _ = DeleteObject(rgn.into());
-        }
-    }
 }
 
 fn ensure_classes() -> HINSTANCE {
@@ -385,7 +371,6 @@ impl PopupMenu {
                 phys_h,
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
-            apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
             let slide = if above { 6.0 * scale } else { -6.0 * scale };
             motion::reveal(self.hwnd, &self.state.compositor, &self.state.visuals.root, slide, true);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -750,7 +735,6 @@ impl Tooltip {
                 phys_h,
                 SWP_NOACTIVATE,
             );
-            apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
             let slide = if above { 4.0 * scale } else { -4.0 * scale };
             motion::reveal(self.hwnd, &self.state.compositor, &self.state.visuals.root, slide, true);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);

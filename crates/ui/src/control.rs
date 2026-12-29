@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -385,7 +385,6 @@ impl ControlWindow {
                 phys_h,
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
-            apply_round_region(self.hwnd, phys_w, phys_h, (style.radius * scale).round() as i32);
             let slide = if above { 10.0 * scale } else { -10.0 * scale };
             motion::reveal(self.hwnd, &self.inner.compositor, &self.inner.root, slide, style.smooth_motion);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -432,7 +431,7 @@ impl CcInner {
         let (phys_w, phys_h) = self.panel_px(style);
         let resized = self.phys_size.get() != (phys_w, phys_h);
         if resized {
-            self.keep_bottom_edge(phys_w, phys_h, style);
+            self.keep_bottom_edge(phys_w, phys_h);
         }
         self.sync_glass(phys_w, phys_h, style, resized);
     }
@@ -586,7 +585,7 @@ impl CcInner {
     }
 
     /// Bảng đổi chiều cao khi đang mở (hàng độ sáng xuất hiện): giữ nguyên mép sát thanh taskbar.
-    fn keep_bottom_edge(&self, phys_w: i32, phys_h: i32, style: &ControlStyle) {
+    fn keep_bottom_edge(&self, phys_w: i32, phys_h: i32) {
         let mut r = RECT::default();
         // SAFETY: Đổi kích thước chính cửa sổ này, không đổi focus.
         unsafe {
@@ -596,7 +595,6 @@ impl CcInner {
             let y = if self.above.get() { r.bottom - phys_h } else { r.top };
             let _ = SetWindowPos(self.hwnd, None, r.left, y, phys_w, phys_h, SWP_NOACTIVATE | SWP_NOZORDER);
         }
-        apply_round_region(self.hwnd, phys_w, phys_h, (style.radius * style.scale).round() as i32);
     }
 
     fn hit(&self, x_px: i32, y_px: i32) -> CcHit {
@@ -1006,20 +1004,6 @@ fn rrect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> D2D1_ROUNDED_RECT {
         },
         radiusX: rad,
         radiusY: rad,
-    }
-}
-
-fn apply_round_region(hwnd: HWND, phys_w: i32, phys_h: i32, radius_px: i32) {
-    // SAFETY: Khi `SetWindowRgn` thành công, Windows nắm quyền sở hữu `rgn`.
-    unsafe {
-        let rgn = if radius_px > 0 {
-            CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
-        } else {
-            CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
-        };
-        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
-            let _ = DeleteObject(rgn.into());
-        }
     }
 }
 

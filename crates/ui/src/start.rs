@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use taskbar_core::color::{Color, Palette};
-use taskbar_core::layout::{APP_ICON, DETAIL_ICON};
-use taskbar_core::start::{PowerKind, Section, StartAction, StartApp, StartState};
+use taskbar_core::layout::{ACCOUNT_PIC, APP_ICON, DETAIL_ICON};
+use taskbar_core::start::{Account, FootPanel, PowerKind, Section, StartAction, StartApp, StartState};
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, SetWindowRgn};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,7 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, 
     SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
@@ -53,6 +53,8 @@ const SEARCH_Y: f32 = 20.0;
 const SEARCH_H: f32 = 34.0;
 const LIST_TOP: f32 = SEARCH_Y + SEARCH_H + 10.0;
 const FOOTER_H: f32 = 46.0;
+/// Bảng tìm kiếm không có chân.
+const FINDER_H: f32 = MENU_H - FOOTER_H + 4.0;
 const LIST_H: f32 = MENU_H - LIST_TOP - FOOTER_H;
 const LIST_W: f32 = MENU_W - PAD * 2.0;
 const COLS: usize = 6;
@@ -74,10 +76,19 @@ const PANE_H: f32 = LIST_H - 8.0;
 const PANE_ACTIONS: f32 = 130.0;
 const ACTION_H: f32 = 32.0;
 
-const POWER_W: f32 = 156.0;
-const POWER_ROW_H: f32 = 30.0;
-const POWER_PAD: f32 = 4.0;
-const POWER_ITEMS: [(&str, &str, StartAction); 4] = [
+const AVATAR: f32 = ACCOUNT_PIC;
+/// Tên tài khoản, tính từ mép trái ô tài khoản.
+const NAME_X: f32 = AVATAR + 16.0;
+const NAME_MAX: f32 = 260.0;
+const PANEL_ROW_H: f32 = 30.0;
+const PANEL_PAD: f32 = 4.0;
+type PanelItem = (&'static str, &'static str, StartAction);
+const ACCOUNT_ITEMS: [PanelItem; 3] = [
+    (glyph::PERSON, "Cài đặt tài khoản", StartAction::AccountSettings),
+    (glyph::LOCK, "Khoá", StartAction::Lock),
+    (glyph::SIGN_OUT, "Đăng xuất", StartAction::SignOut),
+];
+const POWER_ITEMS: [PanelItem; 4] = [
     (glyph::LOCK, "Khoá", StartAction::Lock),
     (glyph::SLEEP, "Ngủ", StartAction::Power(PowerKind::Sleep)),
     (glyph::POWER, "Tắt máy", StartAction::Power(PowerKind::Shutdown)),
@@ -92,8 +103,9 @@ enum StartHit {
     /// Lệnh trong khung chi tiết.
     Action(usize),
     Settings,
+    Account,
     Power,
-    PowerItem(usize),
+    PanelItem(usize),
     None,
 }
 
@@ -124,7 +136,7 @@ struct StartInner {
     text: Rc<TextEngine>,
     data: RefCell<StartState>,
     style: Cell<StartStyle>,
-    username: RefCell<String>,
+    account: RefCell<Account>,
     visible: Cell<bool>,
     last_dismissed: Cell<Option<Instant>>,
     hovered: Cell<StartHit>,
@@ -146,7 +158,7 @@ impl StartWindow {
         comp: &Compositor,
         painter: Rc<WarpPainter>,
         text: Rc<TextEngine>,
-        username: String,
+        account: Account,
         on_action: impl Fn(StartAction, Option<String>) + 'static,
     ) -> windows::core::Result<Self> {
         let hinst = ensure_class();
@@ -208,7 +220,7 @@ impl StartWindow {
                 scale: 1.0,
                 smooth_motion: false,
             }),
-            username: RefCell::new(username),
+            account: RefCell::new(account),
             visible: Cell::new(false),
             last_dismissed: Cell::new(None),
             hovered: Cell::new(StartHit::None),
@@ -224,12 +236,28 @@ impl StartWindow {
         Ok(Self { hwnd, inner })
     }
 
+    pub fn set_account(&self, account: Account) {
+        if *self.inner.account.borrow() == account {
+            return;
+        }
+        *self.inner.account.borrow_mut() = account;
+        if self.inner.visible.get() {
+            self.inner.paint();
+        }
+    }
+
     pub fn set_apps(&self, apps: Vec<StartApp>) {
         let changed = self.inner.data.borrow_mut().set_apps(apps);
         if changed && self.inner.visible.get() {
             self.inner.clamp_scroll();
             self.inner.paint();
         }
+    }
+
+    /// Đưa bảng lên nhận phím; `true` nếu đã nhận được.
+    pub fn focus(&self) -> bool {
+        // SAFETY: Chỉ đổi foreground sang cửa sổ của chính ta.
+        unsafe { SetForegroundWindow(self.hwnd).as_bool() && GetForegroundWindow() == self.hwnd }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -246,17 +274,16 @@ impl StartWindow {
         above: bool,
         mon: (i32, i32, i32, i32),
         style: StartStyle,
+        finder: bool,
     ) {
-        if self.inner.visible.get() {
+        // Start và Tìm kiếm dùng chung cửa sổ: đang mở bảng kia thì đổi nội dung tại chỗ.
+        let switching = self.inner.visible.get();
+        if switching && self.inner.data.borrow().finder == finder {
             self.inner.hide(false);
             return;
         }
-        if self
-            .inner
-            .last_dismissed
-            .get()
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(180))
-        {
+        let just_closed = |t: Instant| t.elapsed() < Duration::from_millis(180);
+        if !switching && self.inner.last_dismissed.get().is_some_and(just_closed) {
             return;
         }
 
@@ -264,7 +291,7 @@ impl StartWindow {
         let mon_lw = (mon.2 as f32 / scale).max(320.0);
         let mon_lh = (mon.3 as f32 / scale).max(320.0);
         let lw = MENU_W.min(mon_lw - 12.0);
-        let lh = MENU_H.min(mon_lh - 60.0);
+        let lh = menu_height(finder).min(mon_lh - 60.0);
         let phys_w = (lw * scale).round().max(1.0) as i32;
         let phys_h = (lh * scale).round().max(1.0) as i32;
         let x = mon.0 + (mon.2 - phys_w) / 2;
@@ -275,13 +302,13 @@ impl StartWindow {
         };
 
         self.inner.style.set(style);
-        self.inner.data.borrow_mut().reset_open();
+        self.inner.data.borrow_mut().reset_open(finder);
         self.inner.hovered.set(StartHit::None);
         self.inner.sync_surface_and_glass(phys_w, phys_h, &style);
         self.inner.snap();
         self.inner.paint_sized(lw, lh);
 
-        // SAFETY: Đặt vị trí, cắt bo góc 4 px và mở menu Start.
+        // SAFETY: Đặt vị trí và mở menu Start.
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -292,7 +319,9 @@ impl StartWindow {
                 phys_h,
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
-            apply_round_region(self.hwnd, phys_w, phys_h, (style.radius * scale).round() as i32);
+            if switching {
+                return;
+            }
             let slide = if above { 10.0 * scale } else { -10.0 * scale };
             motion::reveal(self.hwnd, &self.inner.compositor, &self.inner.root, slide, style.smooth_motion);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -428,18 +457,24 @@ impl StartInner {
         let scale = self.style.get().scale.max(0.1);
         let (x, y) = (x_px as f32 / scale, y_px as f32 / scale);
         let data = self.data.borrow();
-        if data.power_open {
-            let (px, py, pw, ph) = power_panel();
+        if let Some(panel) = data.panel {
+            let (px, py, pw, ph) = panel_rect(panel);
             if x >= px && x < px + pw && y >= py && y < py + ph {
-                let row = ((y - py - POWER_PAD) / POWER_ROW_H).max(0.0) as usize;
-                return StartHit::PowerItem(row.min(POWER_ITEMS.len() - 1));
+                let row = ((y - py - PANEL_PAD) / PANEL_ROW_H).max(0.0) as usize;
+                return StartHit::PanelItem(row.min(panel_items(panel).len() - 1));
             }
         }
         if y >= MENU_H - FOOTER_H {
+            if data.finder {
+                return StartHit::None;
+            }
             for (hit, bx) in footer_buttons() {
                 if x >= bx && x < bx + FOOT_BTN {
                     return hit;
                 }
+            }
+            if (PAD..PAD + self.account_width()).contains(&x) {
+                return StartHit::Account;
             }
             return StartHit::None;
         }
@@ -486,6 +521,7 @@ impl StartInner {
                 self.data.borrow().apps.get(idx).map(|a| a.path.clone())
             }
             StartAction::OpenLocation(idx) => self.data.borrow().apps.get(idx).and_then(|a| a.target.clone()),
+            StartAction::SearchWindows => Some(self.data.borrow().query.trim().to_string()),
             _ => None,
         };
         self.hide(false);
@@ -495,7 +531,8 @@ impl StartInner {
     }
 
     fn click(&self, hit: StartHit) {
-        let was_open = std::mem::take(&mut self.data.borrow_mut().power_open);
+        let panel = self.data.borrow_mut().panel.take();
+        let was_open = panel.is_some();
         match hit {
             StartHit::App(i) if !was_open => {
                 let app = self.data.borrow().hits.get(i).copied();
@@ -514,12 +551,17 @@ impl StartInner {
                 }
             }
             StartHit::Settings => self.fire_action(StartAction::OpenSettings),
-            StartHit::PowerItem(i) => self.fire_action(POWER_ITEMS[i].2),
-            StartHit::Power => {
-                self.data.borrow_mut().power_open = !was_open;
+            StartHit::PanelItem(i) => {
+                if let Some(panel) = panel {
+                    self.fire_action(panel_items(panel)[i].2);
+                }
+            }
+            StartHit::Power | StartHit::Account => {
+                let wanted = if hit == StartHit::Power { FootPanel::Power } else { FootPanel::Account };
+                self.data.borrow_mut().panel = (panel != Some(wanted)).then_some(wanted);
                 self.paint();
             }
-            // Bấm ra ngoài chỉ đóng bảng Nguồn, không mở nhầm ứng dụng bên dưới.
+            // Bấm ra ngoài chỉ đóng bảng nhỏ, không mở nhầm ứng dụng bên dưới.
             StartHit::App(_) | StartHit::More(_) | StartHit::Action(_) | StartHit::None => {
                 if was_open {
                     self.paint();
@@ -547,7 +589,8 @@ impl StartInner {
     }
 
     fn paint(&self) {
-        self.paint_sized(MENU_W, MENU_H);
+        let finder = self.data.borrow().finder;
+        self.paint_sized(MENU_W, menu_height(finder));
     }
 
     /// Nội dung vừa đổi hẳn: vào chỗ ngay, không cuộn hay mờ từ trạng thái cũ sang.
@@ -571,8 +614,9 @@ impl StartInner {
             StartHit::More(i) => hot.extend([StartHit::App(i), StartHit::More(i)]),
             other => hot.push(other),
         }
-        if data.power_open && !hot.contains(&StartHit::Power) {
-            hot.push(StartHit::Power);
+        let opener = data.panel.map(|p| if p == FootPanel::Power { StartHit::Power } else { StartHit::Account });
+        if let Some(opener) = opener.filter(|o| !hot.contains(o)) {
+            hot.push(opener);
         }
         let glowing = self.glow.step(&hot, dt);
         let left = data.scroll - self.scroll.get();
@@ -609,7 +653,7 @@ impl StartInner {
                 let label = if data.apps.is_empty() {
                     "Đang tải ứng dụng...".to_string()
                 } else {
-                    format!("Không tìm thấy ứng dụng nào khớp với “{}”", data.query.trim())
+                    format!("Không có ứng dụng “{}”. Nhấn Enter để tìm bằng Windows.", data.query.trim())
                 };
                 self.text.draw(rt, &label, &self.text.tile_fmt, (PAD, LIST_TOP, LIST_W, LIST_H), &b.muted);
             } else if data.sections.is_empty() {
@@ -631,7 +675,9 @@ impl StartInner {
                 // SAFETY: Thanh cuộn mảnh ở lề phải của danh sách.
                 unsafe { rt.FillRoundedRectangle(&rrect(x, y, 3.0, bar_h, 1.5), &b.track) };
             }
-            self.paint_footer(rt, &b, &data, style.radius * 0.5, px);
+            if !data.finder {
+                self.paint_footer(rt, &b, &data, style.radius * 0.5, px);
+            }
             if style.show_border {
                 let edge = rrect(px * 0.5, px * 0.5, w - px, h - px, style.radius);
                 // SAFETY: Như trên.
@@ -793,20 +839,34 @@ impl StartInner {
         }
     }
 
+    /// Ô tài khoản rộng vừa ảnh và tên.
+    fn account_width(&self) -> f32 {
+        NAME_X + self.text.measure_width(&self.account.borrow().name, &self.text.menu_fmt, NAME_MAX) + 12.0
+    }
+
     fn paint_footer(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32, px: f32) {
         let t = &self.text;
         let fy = MENU_H - FOOTER_H;
-        let username = self.username.borrow();
-        let initial: String = username.chars().take(1).flat_map(char::to_uppercase).collect();
-        let point = Vector2 { x: PAD + 19.0, y: fy + FOOTER_H * 0.5 };
-        // SAFETY: Dải chân sẫm, vạch chia và ảnh đại diện tròn.
+        // SAFETY: Dải chân sẫm và vạch chia.
         unsafe {
             rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: MENU_W, bottom: MENU_H }, &b.footer);
             rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: fy, right: MENU_W, bottom: fy + px }, &b.border);
-            rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 12.0, radiusY: 12.0 }, &b.accent);
         }
-        t.draw(rt, &initial, &t.clock_fmt, (point.x - 13.0, fy, 26.0, FOOTER_H), &b.dark);
-        t.draw(rt, &username, &t.menu_fmt, (PAD + 42.0, fy, 260.0, FOOTER_H), &b.text);
+        let account = self.account.borrow();
+        let row = rrect(PAD, fy + 4.0, self.account_width(), FOOTER_H - 8.0, rad);
+        self.paint_glow(rt, b, StartHit::Account, &row);
+        let (ax, ay) = (PAD + 6.0, fy + (FOOTER_H - AVATAR) * 0.5);
+        if let Some(pic) = &account.pic {
+            draw_pic(rt, pic, ax, ay, AVATAR, AVATAR, 1.0);
+        } else {
+            let radius = AVATAR * 0.5;
+            let point = Vector2 { x: ax + radius, y: ay + radius };
+            let initial: String = account.name.chars().take(1).flat_map(char::to_uppercase).collect();
+            // SAFETY: Tài khoản chưa đặt ảnh thì vẽ chữ cái đầu trong hình tròn.
+            unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: radius, radiusY: radius }, &b.accent) };
+            t.draw(rt, &initial, &t.clock_fmt, (ax, fy, AVATAR, FOOTER_H), &b.dark);
+        }
+        t.draw(rt, &account.name, &t.menu_fmt, (PAD + NAME_X, fy, NAME_MAX + 4.0, FOOTER_H), &b.text);
         for (hit, x) in footer_buttons() {
             let y = fy + (FOOTER_H - FOOT_BTN) * 0.5;
             self.paint_glow(rt, b, hit, &rrect(x, y, FOOT_BTN, FOOT_BTN, rad));
@@ -814,21 +874,21 @@ impl StartInner {
             t.draw(rt, icon, &t.icon_fmt, (x, y, FOOT_BTN, FOOT_BTN), &b.text);
         }
 
-        if !data.power_open {
+        let Some(panel) = data.panel else {
             return;
-        }
-        let (x, y, w, h) = power_panel();
-        // SAFETY: Bảng Nguồn nổi trên lưới, nền đặc để không lẫn chữ bên dưới.
+        };
+        let (x, y, w, h) = panel_rect(panel);
+        // SAFETY: Bảng nhỏ nổi trên lưới, nền đặc để không lẫn chữ bên dưới.
         unsafe {
             rt.FillRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.panel);
             rt.DrawRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.border, px, None);
         }
-        for (i, (icon, label, _)) in POWER_ITEMS.iter().enumerate() {
-            let ry = y + POWER_PAD + i as f32 * POWER_ROW_H;
-            let row = rrect(x + POWER_PAD, ry, w - POWER_PAD * 2.0, POWER_ROW_H, rad);
-            self.paint_glow(rt, b, StartHit::PowerItem(i), &row);
-            t.draw(rt, icon, &t.icon_fmt, (x + 8.0, ry, 32.0, POWER_ROW_H), &b.text);
-            t.draw(rt, label, &t.menu_fmt, (x + 46.0, ry, w - 54.0, POWER_ROW_H), &b.text);
+        for (i, (icon, label, _)) in panel_items(panel).iter().enumerate() {
+            let ry = y + PANEL_PAD + i as f32 * PANEL_ROW_H;
+            let row = rrect(x + PANEL_PAD, ry, w - PANEL_PAD * 2.0, PANEL_ROW_H, rad);
+            self.paint_glow(rt, b, StartHit::PanelItem(i), &row);
+            t.draw(rt, icon, &t.icon_fmt, (x + 8.0, ry, 32.0, PANEL_ROW_H), &b.text);
+            t.draw(rt, label, &t.menu_fmt, (x + 46.0, ry, w - 54.0, PANEL_ROW_H), &b.text);
         }
     }
 }
@@ -869,14 +929,29 @@ fn content_height(data: &StartState) -> f32 {
     section_tops(data).last().map_or(0.0, |(s, top)| top + HEAD_H + grid_height(s) + SECTION_GAP)
 }
 
+fn menu_height(finder: bool) -> f32 {
+    if finder { FINDER_H } else { MENU_H }
+}
+
 fn footer_buttons() -> [(StartHit, f32); 2] {
     let power = MENU_W - PAD - FOOT_BTN;
     [(StartHit::Settings, power - FOOT_BTN - 4.0), (StartHit::Power, power)]
 }
 
-fn power_panel() -> (f32, f32, f32, f32) {
-    let h = POWER_ITEMS.len() as f32 * POWER_ROW_H + POWER_PAD * 2.0;
-    (MENU_W - PAD - POWER_W, MENU_H - FOOTER_H - h - 4.0, POWER_W, h)
+fn panel_items(panel: FootPanel) -> &'static [PanelItem] {
+    match panel {
+        FootPanel::Account => &ACCOUNT_ITEMS,
+        FootPanel::Power => &POWER_ITEMS,
+    }
+}
+
+fn panel_rect(panel: FootPanel) -> (f32, f32, f32, f32) {
+    let h = panel_items(panel).len() as f32 * PANEL_ROW_H + PANEL_PAD * 2.0;
+    let (x, w) = match panel {
+        FootPanel::Account => (PAD, 184.0),
+        FootPanel::Power => (MENU_W - PAD - 156.0, 156.0),
+    };
+    (x, MENU_H - FOOTER_H - h - 4.0, w, h)
 }
 
 struct Brushes {
@@ -938,20 +1013,6 @@ fn rrect(x: f32, y: f32, w: f32, h: f32, rad: f32) -> D2D1_ROUNDED_RECT {
         },
         radiusX: rad,
         radiusY: rad,
-    }
-}
-
-fn apply_round_region(hwnd: HWND, phys_w: i32, phys_h: i32, radius_px: i32) {
-    // SAFETY: Khi `SetWindowRgn` thành công, Windows nắm quyền sở hữu `rgn`.
-    unsafe {
-        let rgn = if radius_px > 0 {
-            CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
-        } else {
-            CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
-        };
-        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
-            let _ = DeleteObject(rgn.into());
-        }
     }
 }
 

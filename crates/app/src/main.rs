@@ -10,24 +10,48 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use taskbar_core::config::{Config, Edge};
 use taskbar_core::data::{MenuAction, QuickStatus, RadioKind, RadioStatus, TrayMouse};
-use taskbar_core::layout::{APP_ICON, DETAIL_ICON, HitTarget, TRAY_ICON};
+use taskbar_core::layout::{ACCOUNT_PIC, APP_ICON, DETAIL_ICON, HitTarget, TRAY_ICON};
 use taskbar_core::pages::PageData;
-use taskbar_core::start::{StartAction, StartApp};
+use taskbar_core::start::{Account, StartAction, StartApp};
 use taskbar_core::state::{Action, AppState, Update};
 use taskbar_platform::appbar::{AppBar, Band};
 use taskbar_platform::apps::{self, AppWatcher};
+use taskbar_platform::batteryhub::BatteryHub;
 use taskbar_platform::display::MonitorRect;
 use taskbar_platform::hotkeys::{self, Hotkeys};
 use taskbar_platform::icons::IconCache;
 use taskbar_platform::pages::PageWorker;
 use taskbar_platform::tray::{self, TrayHost};
 use taskbar_platform::taskbar::{self, TaskbarHider};
-use taskbar_platform::{autostart, clock, config_file, quick, start_apps, status, sysinfo, wallpaper};
+use taskbar_platform::{account, autostart, clock, config_file, quick, shell_ui, start_apps, status, sysinfo, wallpaper};
 use taskbar_ui::{BarEvent, BarView, BarWindow, ControlAction, Panel, Placement};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+/// Start và Search gốc dùng chung một cửa sổ và đổi hình ngay sau khi hiện. Search có ô gõ ở chỗ dock,
+/// Start thì không; hình phải đứng yên đủ lâu mới chắc là bảng nào.
+const SEARCH_SETTLE: Duration = Duration::from_millis(80);
+const START_SETTLE: Duration = Duration::from_millis(150);
+const SEARCH_WATCH: Duration = Duration::from_millis(1000);
+const SEARCH_POLL_MS: u32 = 15;
+
+#[derive(Clone, Copy)]
+enum SearchSeen {
+    Gone,
+    /// Có phải hình của Search không, và từ lúc nào.
+    Watching(bool, Instant),
+    /// Đã bảo bảng gốc đóng, chờ mở bảng của thanh thế chỗ (`true` là bảng tìm kiếm).
+    Replacing(bool, Instant),
+    Judged,
+}
+
+fn wants_search_key(c: &Config) -> bool {
+    c.enable_hotkeys && c.shell_buttons
+}
 
 const WM_APP_START_APPS_READY: u32 = WM_APP + 6;
 const WM_APP_QUICK_READY: u32 = WM_APP + 7;
@@ -78,15 +102,26 @@ fn icon_px(dip: f32) -> u32 {
     (dip * taskbar_platform::display::primary_monitor().scale).round() as u32
 }
 
-type AppsSlot = Arc<Mutex<Option<Vec<StartApp>>>>;
+/// Nội dung Start vừa quét xong, chờ luồng UI nhận.
+#[derive(Default)]
+struct Scanned {
+    apps: Option<Vec<StartApp>>,
+    account: Option<Account>,
+}
 
-/// Quét ứng dụng cho Start Menu ở luồng nền rồi báo về luồng UI.
+type AppsSlot = Arc<Mutex<Scanned>>;
+
+/// Đọc tài khoản và quét ứng dụng cho Start Menu ở luồng nền rồi báo về luồng UI.
 fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
     let slot = Arc::clone(slot);
     std::thread::spawn(move || {
+        let account = account::load(icon_px(ACCOUNT_PIC));
+        if let Ok(mut g) = slot.lock() {
+            g.account = Some(account);
+        }
         start_apps::scan_start_apps(all, (icon_px(APP_ICON), icon_px(DETAIL_ICON)), |list| {
             if let Ok(mut g) = slot.lock() {
-                *g = Some(list);
+                g.apps = Some(list);
             }
             // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
             unsafe {
@@ -166,9 +201,11 @@ fn to_view(st: &AppState) -> BarView {
         status: st.status,
         metrics: st.metrics,
         quick: st.quick,
+        gadgets: st.gadgets.clone(),
         tray: st.tray_icons(true),
         tray_rest: st.tray_icons(false),
         tray_open: st.tray_open,
+        search_box: st.search_box,
         hover: st.hover,
     }
 }
@@ -183,6 +220,7 @@ fn start() -> windows::core::Result<()> {
 
     let state = Rc::new(RefCell::new(AppState::new(config, now, glass_ok)));
     state.borrow_mut().arranger.restore(config_file::load_dock_order());
+    let hub = Rc::new(RefCell::new(BatteryHub::default()));
     let sys_mon = Rc::new(RefCell::new(sysinfo::SysMonitor::default()));
     let icons = Rc::new(RefCell::new(IconCache::default()));
     let window_slot: Rc<RefCell<Option<Rc<BarWindow>>>> = Rc::new(RefCell::new(None));
@@ -258,12 +296,18 @@ fn start() -> windows::core::Result<()> {
             let list = apps::enumerate(&mut icons.borrow_mut(), &own);
             let mon = taskbar_platform::display::primary_monitor();
             let fs = apps::is_foreground_fullscreen(mon, &own);
+            // Ô Search gốc nằm ở mép dưới, chỉ đè lên dock khi thanh cũng ở mép dưới.
+            let at_bottom = state.borrow().config.edge == Edge::Bottom;
+            // Search tự bật lên thì sắp bị thay bằng bảng của thanh, dock không cần nhường chỗ.
+            let stays = !(wants_search_key(&state.borrow().config) && shell_ui::search_uninvited());
+            let search_box = (at_bottom && stays).then(|| shell_ui::search_box(mon)).flatten();
             let glass_ok = taskbar_ui::glass::is_supported();
             let mut need_repaint = false;
             {
                 let mut st = state.borrow_mut();
                 need_repaint |= st.on(Action::SetApps(list), glass_ok).repaint;
                 need_repaint |= st.on(Action::SetFullscreen(fs), glass_ok).repaint;
+                need_repaint |= st.on(Action::SetSearchBox(search_box), glass_ok).repaint;
             }
             if need_repaint {
                 repaint_bar();
@@ -317,13 +361,14 @@ fn start() -> windows::core::Result<()> {
                 let _ = config_file::save(&state.borrow().config);
             }
             if upd.sync_shell {
-                let (hk_on, custom_start) = {
+                let (hk_on, custom_start, search_key) = {
                     let c = &state.borrow().config;
-                    (c.enable_hotkeys, c.custom_start_menu)
+                    (c.enable_hotkeys, c.custom_start_menu, wants_search_key(c))
                 };
                 if let Some(hk) = hotkeys_slot.borrow().as_ref() {
                     hk.set_enabled(hk_on);
                     hk.set_start_key(custom_start);
+                    hk.set_search_key(search_key);
                 }
                 sync_tray();
             }
@@ -338,6 +383,7 @@ fn start() -> windows::core::Result<()> {
 
     let st_cb = Rc::clone(&state);
     let sys_cb = Rc::clone(&sys_mon);
+    let hub_cb = Rc::clone(&hub);
     let win_cb = Rc::clone(&window_slot);
     let ab_cb = Rc::clone(&appbar_slot);
     let hider_cb = Rc::clone(&hider_slot);
@@ -352,20 +398,110 @@ fn start() -> windows::core::Result<()> {
     let quick_cb = Arc::clone(&quick_slot);
     let hwnd_cb = Rc::clone(&own_hwnd);
     let tray_cb = Rc::clone(&tray_slot);
+    let hub_open = Rc::clone(&hub);
     let press_tray = {
         let state = Rc::clone(&state);
         let window_slot = Rc::clone(&window_slot);
         move |target: HitTarget, button: TrayMouse| {
-            let HitTarget::Tray(i) = target else {
-                return;
+            let id = match target {
+                HitTarget::Tray(i) => state.borrow().tray_icons(true).get(i).map(|t| t.id),
+                // Bấm thẻ pin giống như bấm icon khay của BatteryHub cho thiết bị đó.
+                HitTarget::Gadget(i) => {
+                    let st = state.borrow();
+                    st.gadgets.get(i).and_then(|g| st.tray_id_titled(&g.name))
+                }
+                _ => return,
             };
-            let id = state.borrow().tray_icons(true).get(i).map(|t| t.id);
             let rect = window_slot.borrow().as_ref().and_then(|w| w.screen_rect(target));
             if let (Some(id), Some(rect), Some(tray)) = (id, rect, tray_cb.borrow().as_ref()) {
                 tray.click(id, button, rect);
+            } else if matches!(target, HitTarget::Gadget(_)) {
+                // Trả mượn trước khi mở: lúc chờ Shell, nhịp cập nhật vẫn có thể chạy.
+                let exe = hub_open.borrow().exe();
+                if let Some(exe) = exe {
+                    start_apps::launch(&exe);
+                }
             }
         }
     };
+
+    // Mở một bảng của Windows sau khi dẹp các bảng của thanh.
+    let open_shell = Rc::new({
+        let window_slot = Rc::clone(&window_slot);
+        let hider = Rc::clone(&hider_slot);
+        move |open: &dyn Fn()| {
+            let win = window_slot.borrow().clone();
+            if let Some(win) = &win {
+                win.close_panels();
+            }
+            let poll = hider.borrow().as_ref().and_then(|h| h.borrow_mut().lend_focus());
+            open();
+            if let (Some(win), Some(ms)) = (win, poll) {
+                win.schedule_rehide(ms);
+            }
+        }
+    });
+    let search_shell = Rc::clone(&open_shell);
+
+    // Giữ taskbar gốc ẩn, trả focus, và thay Search gốc tự bật lên bằng bảng của thanh.
+    let tend_shell = {
+        let window_slot = Rc::clone(&window_slot);
+        let hider = Rc::clone(&hider_slot);
+        let state = Rc::clone(&state);
+        let seen = Cell::new(SearchSeen::Gone);
+        let scanned = Arc::clone(&scanned_apps);
+        Rc::new(move || {
+            let rehide = hider.borrow().as_ref().and_then(|h| h.borrow_mut().ensure_hidden());
+            let Some(win) = window_slot.borrow().clone() else {
+                return;
+            };
+            let (wants_search, wants_start, all_apps) = {
+                let c = &state.borrow().config;
+                (wants_search_key(c), c.custom_start_menu, c.start_all_apps)
+            };
+            let watch = shell_ui::search_uninvited() && (wants_search || wants_start);
+            let now = Instant::now();
+            let is_search = || shell_ui::search_box(taskbar_platform::display::primary_monitor()).is_some();
+            let next = match seen.get() {
+                SearchSeen::Replacing(finder, at) => {
+                    let done = !shell_ui::search_is_foreground() && win.focus_start(finder);
+                    if done || now - at >= SEARCH_WATCH {
+                        shell_ui::finish_dismiss(win.hwnd());
+                        if done {
+                            scan_start_apps(&scanned, win.hwnd().0 as isize, all_apps);
+                        } else {
+                            win.close_panels();
+                        }
+                        SearchSeen::Judged
+                    } else {
+                        SearchSeen::Replacing(finder, at)
+                    }
+                }
+                _ if !watch => SearchSeen::Gone,
+                SearchSeen::Gone => SearchSeen::Watching(is_search(), now),
+                SearchSeen::Watching(was, _) if is_search() != was => SearchSeen::Watching(!was, now),
+                SearchSeen::Watching(finder, at) => {
+                    let (settle, wanted) =
+                        if finder { (SEARCH_SETTLE, wants_search) } else { (START_SETTLE, wants_start) };
+                    if now - at < settle {
+                        SearchSeen::Watching(finder, at)
+                    } else if wanted {
+                        shell_ui::dismiss_search(win.hwnd());
+                        SearchSeen::Replacing(finder, now)
+                    } else {
+                        SearchSeen::Judged
+                    }
+                }
+                SearchSeen::Judged => SearchSeen::Judged,
+            };
+            seen.set(next);
+            let poll = matches!(next, SearchSeen::Watching(..) | SearchSeen::Replacing(..)).then_some(SEARCH_POLL_MS);
+            if let Some(ms) = rehide.into_iter().chain(poll).min() {
+                win.schedule_rehide(ms);
+            }
+        })
+    };
+    let tend_shell_cb = Rc::clone(&tend_shell);
 
     let bar = Rc::new(BarWindow::new(current_placement.get(), initial_view, move |event| {
         let glass_ok = taskbar_ui::glass::is_supported();
@@ -385,12 +521,14 @@ fn start() -> windows::core::Result<()> {
             BarEvent::StatusPoll => {
                 let snap = status::snapshot();
                 let metrics = sys_cb.borrow_mut().sample();
+                let gadgets = hub_cb.borrow_mut().poll().to_vec();
                 let upd = {
                     let mut st = st_cb.borrow_mut();
                     let mut u = st.on(Action::SetStatus(snap), glass_ok);
                     let u2 = st.on(Action::SetMetrics(metrics), glass_ok);
                     let u3 = st.on(Action::SetGlassAvailable(glass_ok), glass_ok);
-                    u.repaint |= u2.repaint || u3.repaint;
+                    let u4 = st.on(Action::SetGadgets(gadgets), glass_ok);
+                    u.repaint |= u2.repaint || u3.repaint || u4.repaint;
                     u.sync_glass |= u3.sync_glass;
                     u
                 };
@@ -425,17 +563,25 @@ fn start() -> windows::core::Result<()> {
                     HitTarget::Start => {
                         if st_cb.borrow().config.custom_start_menu {
                             if let Some(win) = win_cb.borrow().as_ref()
-                                && win.toggle_start()
+                                && win.toggle_start(false)
                             {
                                 // Mở menu thì quét lại để thấy ngay ứng dụng vừa cài hay vừa gỡ.
                                 scan_start_apps(&scanned_cb, hwnd_cb.get(), st_cb.borrow().config.start_all_apps);
                             }
                         } else {
-                            apps::open_start();
+                            open_shell(&shell_ui::open_start);
                         }
                     }
+                    HitTarget::Search => {
+                        if let Some(win) = win_cb.borrow().as_ref()
+                            && win.toggle_start(true)
+                        {
+                            scan_start_apps(&scanned_cb, hwnd_cb.get(), st_cb.borrow().config.start_all_apps);
+                        }
+                    }
+                    HitTarget::Notifications => open_shell(&shell_ui::open_notifications),
                     HitTarget::SysChip => start_apps::open_task_manager(),
-                    HitTarget::Tray(_) => press_tray(target, TrayMouse::Left),
+                    HitTarget::Tray(_) | HitTarget::Gadget(_) => press_tray(target, TrayMouse::Left),
                     HitTarget::TrayMore => {
                         let mut open = false;
                         if let Some(win) = win_cb.borrow().as_ref() {
@@ -505,8 +651,12 @@ fn start() -> windows::core::Result<()> {
                 press_tray(target, TrayMouse::Middle);
                 None
             }
-            BarEvent::RightClick { target: target @ HitTarget::Tray(_), .. } => {
+            BarEvent::RightClick { target: target @ (HitTarget::Tray(_) | HitTarget::Gadget(_)), .. } => {
                 press_tray(target, TrayMouse::Right);
+                None
+            }
+            BarEvent::RightClick { target: HitTarget::Start, .. } => {
+                open_shell(&shell_ui::open_quick_links);
                 None
             }
             BarEvent::RightClick {
@@ -514,6 +664,8 @@ fn start() -> windows::core::Result<()> {
                 screen_x,
             } => {
                 let items = match target {
+                    HitTarget::Net | HitTarget::Audio | HitTarget::Battery => AppState::quick_menu(),
+                    HitTarget::Clock | HitTarget::Notifications => AppState::clock_menu(),
                     HitTarget::App(i) => st_cb
                         .borrow()
                         .apps
@@ -559,6 +711,7 @@ fn start() -> windows::core::Result<()> {
                     MenuAction::ToggleAutostart => {
                         let _ = autostart::set_enabled(!autostart::is_enabled());
                     }
+                    MenuAction::OpenUri(uri) => open_shell(&|| start_apps::open_settings(uri)),
                     MenuAction::OpenConfig => config_file::open_in_editor(),
                     MenuAction::ReloadConfig => {
                         let cfg = config_file::load_or_create();
@@ -576,12 +729,7 @@ fn start() -> windows::core::Result<()> {
                 None
             }
             BarEvent::RehideTaskbar => {
-                if let Some(h) = hider_cb.borrow().as_ref()
-                    && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
-                    && let Some(win) = win_cb.borrow().as_ref()
-                {
-                    win.schedule_rehide(wait_ms);
-                }
+                tend_shell_cb();
                 None
             }
             BarEvent::Closing => {
@@ -600,7 +748,9 @@ fn start() -> windows::core::Result<()> {
     *window_slot.borrow_mut() = Some(Rc::clone(&bar));
 
     // Gắn Start Menu riêng (bo góc 4 px, không viền, Translucent) và quét app ở luồng nền.
-    bar.attach_start(start_apps::username(), |action, path| match action {
+    let account = Account { name: account::login_name(), pic: None };
+    bar.attach_start(account, move |action, path| match action {
+        StartAction::SearchWindows => search_shell(&|| shell_ui::search_windows(path.as_deref().unwrap_or_default())),
         StartAction::Launch(_) => {
             if let Some(p) = path {
                 start_apps::launch(&p);
@@ -617,7 +767,9 @@ fn start() -> windows::core::Result<()> {
             }
         }
         StartAction::OpenSettings => start_apps::open_settings("ms-settings:"),
+        StartAction::AccountSettings => start_apps::open_settings("ms-settings:yourinfo"),
         StartAction::Lock => start_apps::lock_pc(),
+        StartAction::SignOut => start_apps::sign_out(),
         StartAction::Power(kind) => start_apps::run_power(kind),
         StartAction::Close => {}
     });
@@ -650,6 +802,7 @@ fn start() -> windows::core::Result<()> {
             raw_sync(false);
             true
         } else if let Some(fs) = AppBar::fullscreen_event(msg, wp, lp) {
+            let fs = fs && !shell_ui::overlay_is_foreground();
             let glass_ok = taskbar_ui::glass::is_supported();
             if raw_state.borrow_mut().on(Action::SetFullscreen(fs), glass_ok).repaint {
                 raw_repaint();
@@ -670,37 +823,31 @@ fn start() -> windows::core::Result<()> {
             raw_sync(true);
             true
         } else if msg == taskbar::WM_APP_TRAY_SHOWN {
-            if let Some(h) = raw_hider.borrow().as_ref()
-                && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
-                && let Some(win) = raw_win.borrow().as_ref()
-            {
-                win.schedule_rehide(wait_ms);
-            }
+            tend_shell();
             true
         } else if msg == apps::WM_APP_APPS_CHANGED {
             // Windows 11 có thể tự hiện lại `Shell_TrayWnd` khi mở Start menu.
-            if let Some(h) = raw_hider.borrow().as_ref()
-                && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
-                && let Some(win) = raw_win.borrow().as_ref()
-            {
-                win.schedule_rehide(wait_ms);
-            }
+            tend_shell();
             raw_apps();
             true
         } else if msg == hotkeys::WM_APP_START_KEY {
-            if raw_state.borrow().config.custom_start_menu
+            let finder = wp == 1;
+            if (finder || raw_state.borrow().config.custom_start_menu)
                 && let Some(win) = raw_win.borrow().as_ref()
-                && win.toggle_start()
+                && win.toggle_start(finder)
             {
                 scan_start_apps(&raw_scanned, win.hwnd().0 as isize, raw_state.borrow().config.start_all_apps);
             }
             true
         } else if msg == WM_APP_START_APPS_READY {
-            let ready = raw_scanned.lock().ok().and_then(|mut g| g.take());
-            if let Some(list) = ready
-                && let Some(win) = raw_win.borrow().as_ref()
-            {
-                win.set_start_apps(list);
+            let ready = raw_scanned.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+            if let Some(win) = raw_win.borrow().as_ref() {
+                if let Some(account) = ready.account {
+                    win.set_account(account);
+                }
+                if let Some(list) = ready.apps {
+                    win.set_start_apps(list);
+                }
             }
             true
         } else if msg == WM_APP_QUICK_READY {
@@ -818,19 +965,22 @@ fn start() -> windows::core::Result<()> {
         let tint = wallpaper::primary_wallpaper_tint();
         let snap = status::snapshot();
         let metrics = sys_mon.borrow_mut().sample();
+        let gadgets = hub.borrow_mut().poll().to_vec();
         let mut st = state.borrow_mut();
         let _ = st.on(Action::SetWallpaperTint(tint), glass_ok);
         let _ = st.on(Action::SetStatus(snap), glass_ok);
         let _ = st.on(Action::SetMetrics(metrics), glass_ok);
+        let _ = st.on(Action::SetGadgets(gadgets), glass_ok);
     }
 
-    let (hk_on, custom_start) = {
+    let (hk_on, custom_start, search_key) = {
         let c = &state.borrow().config;
-        (c.enable_hotkeys, c.custom_start_menu)
+        (c.enable_hotkeys, c.custom_start_menu, wants_search_key(c))
     };
     hider.borrow_mut().set_hidden(true);
     hotkeys.set_enabled(hk_on);
     hotkeys.set_start_key(custom_start);
+    hotkeys.set_search_key(search_key);
 
     refresh_quick(&quick_slot, own_hwnd.get(), None);
     sync_appbar(false);

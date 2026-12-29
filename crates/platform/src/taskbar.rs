@@ -25,7 +25,7 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows, GetClassNameW,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, SetForegroundWindow,
     GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostMessageW, SPI_SETWORKAREA,
     SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow, SystemParametersInfoW,
@@ -37,6 +37,13 @@ const SHOW_SETTLE: Duration = Duration::from_millis(400);
 const STOP_EVENT_NAME: PCWSTR = w!("Local\\TaskbarUI.Guard.Stop");
 /// Tin nhắn báo `Shell_TrayWnd`/`Shell_SecondaryTrayWnd` vừa bị Windows cho hiện lại.
 pub const WM_APP_TRAY_SHOWN: u32 = WM_APP + 4;
+/// Chờ menu `Win+X` kịp hiện trước khi kết luận focus bị kẹt ở taskbar đang ẩn.
+const FOCUS_GRACE: Duration = Duration::from_millis(600);
+const FOCUS_POLL_MS: u32 = 150;
+/// Chờ một bảng của Windows mở ra sau khi thanh nhận focus thay cho ứng dụng.
+const OPEN_WAIT: Duration = Duration::from_millis(1500);
+/// Popup cao hơn mức này là menu; thấp hơn là chú thích của nút đang vô hình.
+const MENU_MIN_H: i32 = 90;
 const REHIDE_COOLDOWN: Duration = Duration::from_millis(32);
 
 thread_local! {
@@ -164,6 +171,31 @@ fn explorer_pid(bars: &[HWND]) -> u32 {
         }
     }
     pid
+}
+
+/// Explorer có đang mở menu (không tính chú thích nhỏ) hay không.
+fn explorer_menu_open(pid: u32) -> bool {
+    unsafe extern "system" fn find(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` trỏ tới cặp `(pid, kết quả)` sống trong lượt duyệt đồng bộ.
+        unsafe {
+            let (pid, found) = &mut *(lparam.0 as *mut (u32, bool));
+            let (mut owner, mut r) = (0u32, RECT::default());
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            let class = || crate::shell_ui::class_of(hwnd);
+            *found = owner == *pid
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut r).is_ok()
+                && r.bottom - r.top > MENU_MIN_H
+                && matches!(class().as_str(), "Xaml_WindowedPopupClass" | "#32768");
+            BOOL(i32::from(!*found))
+        }
+    }
+    let mut query = (pid, false);
+    // SAFETY: `EnumWindows` chạy đồng bộ; dừng sớm khi đã thấy.
+    unsafe {
+        let _ = EnumWindows(Some(find), LPARAM((&raw mut query) as isize));
+    }
+    query.1
 }
 
 fn hide_verified(hwnd: HWND) {
@@ -335,6 +367,10 @@ pub struct TaskbarHider {
     _guard_child: Option<Child>,
     hooks: Vec<HWINEVENTHOOK>,
     last_hide: HashMap<isize, Instant>,
+    /// Lúc taskbar đang ẩn bắt đầu giữ focus mà không mở menu nào.
+    focus_stuck: Option<Instant>,
+    /// Lúc thanh nhận focus để mở một bảng của Windows.
+    lent: Option<Instant>,
 }
 
 impl TaskbarHider {
@@ -346,6 +382,8 @@ impl TaskbarHider {
             _guard_child: None,
             hooks: Vec::new(),
             last_hide: HashMap::new(),
+            focus_stuck: None,
+            lent: None,
         }
     }
 
@@ -365,13 +403,14 @@ impl TaskbarHider {
     }
 
     /// Ẩn lại ngay nếu Explorer tự cho hiện taskbar (ví dụ khi mở Start menu trên Windows 11).
-    /// Trả về `Some(ms)` nếu còn thanh đang hiện nhưng đang trong thời gian chờ 32 ms để hẹn ẩn lại.
+    /// Đồng thời lấy lại focus nếu taskbar đang ẩn giữ nó.
+    /// Trả về `Some(ms)` nếu cần gọi lại: còn thanh đang chờ ẩn, hoặc focus đang ở taskbar ẩn.
     pub fn ensure_hidden(&mut self) -> Option<u32> {
         if !self.hidden {
             return None;
         }
         let now = Instant::now();
-        let mut retry_ms: Option<u32> = None;
+        let mut retry_ms = self.release_focus(now);
         for hwnd in find_taskbars() {
             // SAFETY: Đọc trạng thái hiển thị của taskbar đã xác minh.
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -391,6 +430,60 @@ impl TaskbarHider {
             self.last_hide.insert(key, now);
         }
         retry_ms
+    }
+
+    /// Gọi ngay trước khi mở một bảng của Windows. Ứng dụng quyền quản trị đang ở trước thì thanh nhận
+    /// focus thay nó, nếu không Windows chặn lệnh mở. Trả về nhịp cần gọi `ensure_hidden` để trả focus.
+    pub fn lend_focus(&mut self) -> Option<u32> {
+        if !self.hidden || !crate::apps::foreground_is_elevated() {
+            return None;
+        }
+        // SAFETY: Cửa sổ của chính ta; người dùng vừa bấm vào nó nên Windows cho phép.
+        let taken = unsafe { SetForegroundWindow(self.notify_hwnd) }.as_bool();
+        self.lent = taken.then(Instant::now);
+        taken.then_some(FOCUS_POLL_MS)
+    }
+
+    /// Bảng đã đóng, hoặc không mở được, mà focus còn ở thanh thì trả lại cho ứng dụng.
+    fn return_lent_focus(&mut self, fg: HWND, now: Instant) -> Option<u32> {
+        let since = self.lent?;
+        if fg == self.notify_hwnd {
+            if now.duration_since(since) >= OPEN_WAIT {
+                self.lent = None;
+                crate::apps::focus_last_window();
+                return None;
+            }
+        } else if crate::shell_ui::is_shell_class(&crate::shell_ui::class_of(fg)) {
+            // Bảng đã mở: khi nó đóng thì trả ngay.
+            self.lent = now.checked_sub(OPEN_WAIT);
+        } else if !fg.is_invalid() {
+            self.lent = None;
+            return None;
+        }
+        Some(FOCUS_POLL_MS)
+    }
+
+    /// `Win+X`, `Win+B`, `Win+T` đưa focus vào taskbar gốc. Khi nó ẩn, phím gõ tiếp theo rơi vào khoảng
+    /// không, nên menu đóng xong thì trả focus về cửa sổ trước đó.
+    fn release_focus(&mut self, now: Instant) -> Option<u32> {
+        // SAFETY: Chỉ truy vấn cửa sổ foreground.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() || !is_explorer_taskbar(fg) {
+            self.focus_stuck = None;
+            return self.return_lent_focus(fg, now);
+        }
+        if explorer_menu_open(explorer_pid(&[fg])) {
+            // Menu đóng là trả focus ngay, không cần chờ thêm.
+            self.focus_stuck = now.checked_sub(FOCUS_GRACE);
+            return Some(FOCUS_POLL_MS);
+        }
+        let since = *self.focus_stuck.get_or_insert(now);
+        if now.duration_since(since) >= FOCUS_GRACE {
+            self.focus_stuck = None;
+            crate::apps::focus_last_window();
+            return None;
+        }
+        Some(FOCUS_POLL_MS)
     }
 
     fn install_hooks(&mut self, bars: &[HWND]) {

@@ -28,6 +28,11 @@ pub enum TrayMouse {
 }
 
 impl TrayIcon {
+    /// Dòng đầu của chú thích.
+    pub fn title(&self) -> &str {
+        self.tip.lines().next().unwrap_or_default().trim()
+    }
+
     /// Tên trên một dòng cho tooltip.
     pub fn label(&self) -> String {
         let lines = self.tip.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -138,6 +143,9 @@ pub enum MenuAction {
     CycleTheme,
     ToggleBorder,
     ToggleSeconds,
+    ToggleShellButtons,
+    /// Mở một địa chỉ của Windows, ví dụ `ms-settings:sound`.
+    OpenUri(&'static str),
     OpenConfig,
     ReloadConfig,
     Exit,

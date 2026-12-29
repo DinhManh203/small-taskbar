@@ -39,12 +39,30 @@ pub enum PowerKind {
     Shutdown,
 }
 
+/// Bảng nhỏ mở từ chân Start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FootPanel {
+    Account,
+    Power,
+}
+
+/// Tài khoản Windows hiện ở chân Start.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    pub name: String,
+    pub pic: Option<Pic>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartAction {
     Launch(usize),
     RunAsAdmin(usize),
     OpenLocation(usize),
     OpenSettings,
+    AccountSettings,
+    SignOut,
+    /// Chuyển đoạn đang gõ sang tìm kiếm của Windows.
+    SearchWindows,
     Lock,
     Power(PowerKind),
     Close,
@@ -136,8 +154,13 @@ impl SearchKey {
     }
 }
 
+/// Số ứng dụng hay dùng hiện sẵn khi mở từ nút Tìm kiếm (ba hàng).
+const FREQUENT: usize = 18;
+
 #[derive(Clone, Debug, Default)]
 pub struct StartState {
+    /// Mở từ nút Tìm kiếm: chưa gõ thì hiện ứng dụng hay dùng thay cho lưới đầy đủ.
+    pub finder: bool,
     pub apps: Vec<StartApp>,
     keys: Vec<SearchKey>,
     pub query: String,
@@ -150,8 +173,7 @@ pub struct StartState {
     pub navigating: bool,
     /// Lệnh đang chọn trong khung chi tiết (phím mũi tên phải khi tìm kiếm).
     pub action: Option<usize>,
-    /// Hàng nút nguồn ở chân menu đang mở.
-    pub power_open: bool,
+    pub panel: Option<FootPanel>,
 }
 
 impl StartState {
@@ -174,7 +196,8 @@ impl StartState {
         !self.query.trim().is_empty()
     }
 
-    pub fn reset_open(&mut self) {
+    pub fn reset_open(&mut self, finder: bool) {
+        self.finder = finder;
         self.query.clear();
         self.query_changed();
     }
@@ -183,7 +206,7 @@ impl StartState {
     fn query_changed(&mut self) {
         self.scroll = 0.0;
         self.selected = 0;
-        self.power_open = false;
+        self.panel = None;
         self.action = None;
         self.navigating = self.searching();
         self.refilter();
@@ -203,7 +226,7 @@ impl StartState {
     }
 
     pub fn clear_or_close(&mut self) -> bool {
-        if std::mem::take(&mut self.power_open) {
+        if self.panel.take().is_some() {
             return false;
         }
         if !self.query.is_empty() {
@@ -218,7 +241,9 @@ impl StartState {
         let q = fold_vi(self.query.trim());
         self.hits.clear();
         self.sections.clear();
-        if q.is_empty() {
+        if q.is_empty() && self.finder {
+            self.add_frequent();
+        } else if q.is_empty() {
             self.add_section("Đã ghim", |a| a.pinned);
             self.add_section("Ứng dụng", |a| a.listed && !a.system);
             self.add_section("Công cụ hệ thống", |a| a.listed && a.system);
@@ -241,6 +266,17 @@ impl StartState {
         } else {
             self.selected.min(self.hits.len() - 1)
         };
+    }
+
+    fn add_frequent(&mut self) {
+        let mut used: Vec<_> = (0..self.apps.len()).filter(|&i| self.apps[i].usage > 0).collect();
+        used.sort_by_key(|&i| Reverse(self.apps[i].usage));
+        used.truncate(FREQUENT);
+        if used.is_empty() {
+            return self.add_section("Đã ghim", |a| a.pinned);
+        }
+        self.sections.push(Section { title: "Hay dùng", start: 0, len: used.len() });
+        self.hits = used;
     }
 
     fn add_section(&mut self, title: &'static str, keep: impl Fn(&StartApp) -> bool) {
@@ -279,6 +315,7 @@ impl StartState {
     pub fn enter_action(&self) -> Option<StartAction> {
         match self.action {
             Some(at) => self.detail_actions().get(at).copied(),
+            None if self.searching() && self.hits.is_empty() => Some(StartAction::SearchWindows),
             None => self.selected_app().map(StartAction::Launch),
         }
     }
@@ -356,7 +393,7 @@ mod tests {
     }
 
     fn search(st: &mut StartState, query: &str) -> Vec<String> {
-        st.reset_open();
+        st.reset_open(false);
         query.chars().for_each(|c| st.push_char(c));
         st.hits.iter().map(|&i| st.apps[i].name.clone()).collect()
     }
@@ -457,7 +494,7 @@ mod tests {
         assert_eq!(st.selected_app(), Some(2));
         assert_eq!(st.hits, vec![2, 0]);
         st.selected = 1;
-        st.reset_open();
+        st.reset_open(false);
         assert_eq!(st.selected, 0);
     }
 
@@ -473,8 +510,31 @@ mod tests {
         assert!(st.query.is_empty());
         assert_eq!(st.hits.len(), 3);
         assert!(st.clear_or_close());
-        st.power_open = true;
+        st.panel = Some(FootPanel::Power);
         assert!(!st.clear_or_close());
-        assert!(!st.power_open);
+        assert!(st.panel.is_none());
+    }
+
+    #[test]
+    fn search_button_starts_with_frequent_apps() {
+        let app = |name: &str, usage, pinned| StartApp { name: name.into(), usage, pinned, listed: true, ..Default::default() };
+        let mut st = StartState::default();
+        let names = |st: &StartState| st.hits.iter().map(|&i| st.apps[i].name.clone()).collect::<Vec<_>>();
+        st.set_apps(vec![app("Lịch", 0, true), app("Chrome", 5, false), app("Zalo", 9, false)]);
+        st.reset_open(true);
+        assert_eq!(names(&st), ["Zalo", "Chrome"]);
+        assert_eq!(st.enter_action(), None);
+
+        "lich".chars().for_each(|c| st.push_char(c));
+        assert_eq!(st.enter_action(), Some(StartAction::Launch(0)));
+        "xyz".chars().for_each(|c| st.push_char(c));
+        assert_eq!(st.enter_action(), Some(StartAction::SearchWindows));
+
+        st.reset_open(false);
+        assert_eq!(st.sections[0].title, "Đã ghim");
+        // Máy chưa có số liệu dùng thì hiện ứng dụng đã ghim.
+        st.set_apps(vec![app("Lịch", 0, true), app("Chrome", 0, false)]);
+        st.reset_open(true);
+        assert_eq!(names(&st), ["Lịch"]);
     }
 }

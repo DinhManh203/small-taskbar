@@ -32,7 +32,13 @@ impl RectF {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HitTarget {
     Start,
+    /// Mở bảng tìm kiếm của thanh.
+    Search,
+    /// Mở Trung tâm thông báo của Windows.
+    Notifications,
     SysChip,
+    /// Thiết bị không dây thứ `n` của BatteryHub.
+    Gadget(usize),
     App(usize),
     /// Nút `+N`; giá trị là chỉ số nhóm đầu tiên bị ẩn.
     Overflow(usize),
@@ -53,12 +59,15 @@ pub struct BarLayout {
     pub width: f32,
     pub height: f32,
     pub clustered: bool,
-    /// Cụm CPU/RAM; không có khi tắt hoặc màn hình quá hẹp.
+    /// Cụm CPU/RAM và pin thiết bị; không có khi tắt hoặc màn hình quá hẹp.
     pub left_cluster: Option<RectF>,
     pub center_cluster: RectF,
     pub right_cluster: RectF,
     pub start: RectF,
+    pub search: Option<RectF>,
     pub sys_chip: Option<RectF>,
+    /// Một ô cho mỗi thiết bị không dây có pin.
+    pub gadgets: Vec<RectF>,
     pub apps: Vec<RectF>,
     pub overflow: Option<RectF>,
     /// Một ô cho mỗi icon khay; ô rộng 0 là icon không đủ chỗ hiện.
@@ -69,6 +78,8 @@ pub struct BarLayout {
     pub battery: Option<RectF>,
     /// Đồng hồ hai dòng: giờ trên, ngày dưới.
     pub clock: RectF,
+    /// Nút thông báo giữa đồng hồ và dải hiện desktop.
+    pub notifications: Option<RectF>,
     pub show_desktop: RectF,
 }
 
@@ -79,6 +90,8 @@ const ITEM_GAP: f32 = 3.0;
 
 pub const START_W: f32 = 40.0;
 pub const SYS_CHIP_W: f32 = 132.0;
+/// Ô pin của một thiết bị: icon và số phần trăm.
+pub const GADGET_W: f32 = 58.0;
 /// Cỡ icon khay hệ thống (DIP), cũng là cỡ icon được trích sẵn.
 pub const TRAY_ICON: f32 = 16.0;
 const TRAY_W: f32 = 26.0;
@@ -87,6 +100,7 @@ pub const NET_W: f32 = 25.0;
 pub const AUDIO_W: f32 = 25.0;
 pub const BATTERY_W: f32 = 54.0;
 pub const CLOCK_W: f32 = 72.0;
+const NOTIFICATIONS_W: f32 = 28.0;
 pub const SHOW_DESKTOP_W: f32 = 8.0;
 
 /// Cỡ icon ứng dụng (DIP) trên thanh và trong Start Menu, bằng taskbar Windows 11. Icon được thu sẵn về
@@ -94,6 +108,8 @@ pub const SHOW_DESKTOP_W: f32 = 8.0;
 pub const APP_ICON: f32 = 24.0;
 /// Icon lớn trong khung chi tiết của ô tìm kiếm.
 pub const DETAIL_ICON: f32 = 48.0;
+/// Ảnh đại diện ở chân Start.
+pub const ACCOUNT_PIC: f32 = 28.0;
 /// Từ bề rộng này trở lên nút mới hiện tên cạnh icon.
 pub const APP_SLOT_LABEL_MIN: f32 = 96.0;
 const APP_SLOT_ICON: f32 = 40.0;
@@ -113,6 +129,11 @@ pub struct BarSpec {
     pub tray_more: bool,
     pub clustered: bool,
     pub show_sys_chip: bool,
+    pub gadget_count: usize,
+    /// Hiện nút Tìm kiếm, Thông báo.
+    pub shell_buttons: bool,
+    /// Khoảng `(trái, phải)` mà ô Search gốc đang chiếm: Start đứng trước, ứng dụng đứng sau.
+    pub search_box: Option<(f32, f32)>,
 }
 
 impl BarLayout {
@@ -130,7 +151,9 @@ impl BarLayout {
             center_cluster: self.center_cluster.toward(to.center_cluster, k),
             right_cluster: self.right_cluster.toward(to.right_cluster, k),
             start: self.start.toward(to.start, k),
+            search: opt(self.search, to.search),
             sys_chip: opt(self.sys_chip, to.sys_chip),
+            gadgets: all(&self.gadgets, &to.gadgets),
             apps: all(&self.apps, &to.apps),
             overflow: opt(self.overflow, to.overflow),
             tray: all(&self.tray, &to.tray),
@@ -139,13 +162,16 @@ impl BarLayout {
             audio: self.audio.toward(to.audio, k),
             battery: opt(self.battery, to.battery),
             clock: self.clock.toward(to.clock, k),
+            notifications: opt(self.notifications, to.notifications),
             show_desktop: self.show_desktop.toward(to.show_desktop, k),
             ..to.clone()
         }
     }
 
     pub fn compute(spec: BarSpec) -> Self {
-        let BarSpec { width, height, app_count, labels, status, tray_count, tray_more, clustered, show_sys_chip } = spec;
+        let BarSpec { width, height, app_count, labels, status, tray_count, tray_more, clustered, show_sys_chip, .. } =
+            spec;
+        let shell_buttons = spec.shell_buttons && width >= 620.0;
         let item_h = (height - PAD_Y * 2.0).max(16.0);
         let y = PAD_Y;
 
@@ -157,10 +183,18 @@ impl BarLayout {
             w: SYS_CHIP_W,
             h: item_h,
         });
-        let left_cluster = sys_chip.map(|r| RectF {
+        // Pin thiết bị nối sau CPU/RAM; cụm trái không lấn quá một phần ba thanh.
+        let mut left_end = sys_chip.map_or(left_x + CLUSTER_PAD_X, |r| r.x + r.w);
+        let mut gadgets = Vec::new();
+        while gadgets.len() < spec.gadget_count && left_end + ITEM_GAP + GADGET_W <= width / 3.0 {
+            let x = if left_end > left_x + CLUSTER_PAD_X { left_end + ITEM_GAP } else { left_end };
+            gadgets.push(RectF { x, y, w: GADGET_W, h: item_h });
+            left_end = x + GADGET_W;
+        }
+        let left_cluster = (sys_chip.is_some() || !gadgets.is_empty()).then_some(RectF {
             x: left_x,
             y: 0.0,
-            w: r.w + CLUSTER_PAD_X * 2.0,
+            w: left_end + CLUSTER_PAD_X - left_x,
             h: height,
         });
 
@@ -173,6 +207,11 @@ impl BarLayout {
             h: height,
         };
         rx = (rx - SHOW_DESKTOP_W).min(width - SHOW_DESKTOP_W - 2.0);
+
+        let notifications = shell_buttons.then(|| {
+            rx -= NOTIFICATIONS_W;
+            RectF { x: rx, y, w: NOTIFICATIONS_W, h: item_h }
+        });
 
         let clock = RectF {
             x: rx - CLOCK_W,
@@ -211,7 +250,9 @@ impl BarLayout {
 
         // Khay hệ thống đứng trước nút mạng; chừa chỗ cho Start và vài ứng dụng, thiếu thì bỏ icon ngoài cùng.
         rx = net.x;
-        let keep = avail_x + CLUSTER_PAD_X * 3.0 + CLUSTER_GAP + START_W + APP_SLOT_ICON * 3.0 + TRAY_MORE_W;
+        // Start, rồi tới Tìm kiếm.
+        let mut lead_w = START_W + if shell_buttons { START_W + ITEM_GAP } else { 0.0 };
+        let keep = avail_x + CLUSTER_PAD_X * 3.0 + CLUSTER_GAP + lead_w + APP_SLOT_ICON * 3.0 + TRAY_MORE_W;
         let fits = ((rx - keep) / TRAY_W).max(0.0) as usize;
         let mut tray = vec![RectF::default(); tray_count];
         for slot in tray.iter_mut().rev().take(fits) {
@@ -232,15 +273,26 @@ impl BarLayout {
 
         // ---- Cụm giữa: Start + dock ứng dụng (căn giữa màn hình, trừ khi chạm cụm bên) ----
         let avail_r = (right_cluster.x - CLUSTER_GAP).max(avail_x);
-        let avail_w = (avail_r - avail_x).max(0.0);
+        // Ô Search gốc đang mở: chừa đúng chỗ của nó trong dock như taskbar thật. Thiếu chỗ thì giữ dock tại chỗ.
+        let box_at = |(from, _): (f32, f32)| (from - ITEM_GAP - START_W - CLUSTER_PAD_X).round();
+        let search_box = spec.search_box.filter(|&(from, to)| {
+            box_at((from, to)) >= avail_x && to + (ITEM_GAP + APP_SLOT_ICON) * 3.0 + CLUSTER_PAD_X <= avail_r
+        });
+        let dock_x = search_box.map_or(avail_x, box_at);
+        if let Some((_, to)) = search_box {
+            lead_w = to - dock_x - CLUSTER_PAD_X;
+        }
+        let avail_w = (avail_r - dock_x).max(0.0);
 
-        let inner_avail = (avail_w - CLUSTER_PAD_X * 2.0 - START_W - ITEM_GAP).max(0.0);
+        let inner_avail = (avail_w - CLUSTER_PAD_X * 2.0 - lead_w - ITEM_GAP).max(0.0);
         let (slot_w, visible) = fit_dock(app_count, inner_avail, labels);
         let hidden = visible < app_count;
         let shown = visible as f32 * (slot_w + ITEM_GAP);
         let extra = if hidden { ITEM_GAP + OVERFLOW_W } else { 0.0 };
-        let cluster_w = START_W + shown + extra + CLUSTER_PAD_X * 2.0;
-        let cx = if clustered {
+        let cluster_w = lead_w + shown + extra + CLUSTER_PAD_X * 2.0;
+        let cx = if search_box.is_some() {
+            dock_x
+        } else if clustered {
             ((width - cluster_w) * 0.5).clamp(avail_x, (avail_r - cluster_w).max(avail_x))
         } else {
             avail_x
@@ -248,6 +300,15 @@ impl BarLayout {
         .round();
         let start = RectF { x: cx + CLUSTER_PAD_X, y, w: START_W, h: item_h };
         let mut x = start.x + START_W + ITEM_GAP;
+        let search = if let Some((from, to)) = search_box {
+            x = to + ITEM_GAP;
+            Some(RectF { x: from, w: to - from, ..start })
+        } else {
+            shell_buttons.then(|| {
+                x += START_W + ITEM_GAP;
+                RectF { x: x - START_W - ITEM_GAP, ..start }
+            })
+        };
         let mut app_rects = Vec::with_capacity(visible);
         for _ in 0..visible {
             app_rects.push(RectF { x, y, w: slot_w, h: item_h });
@@ -264,7 +325,9 @@ impl BarLayout {
             center_cluster,
             right_cluster,
             start,
+            search,
             sys_chip,
+            gadgets,
             apps: app_rects,
             overflow,
             tray,
@@ -273,6 +336,7 @@ impl BarLayout {
             audio,
             battery,
             clock,
+            notifications,
             show_desktop,
         }
     }
@@ -287,8 +351,18 @@ impl BarLayout {
         if self.start.contains(x, y) {
             return HitTarget::Start;
         }
+        let shell = [
+            (self.search, HitTarget::Search),
+            (self.notifications, HitTarget::Notifications),
+        ];
+        if let Some((_, target)) = shell.into_iter().find(|(r, _)| r.is_some_and(|r| r.contains(x, y))) {
+            return target;
+        }
         if self.sys_chip.is_some_and(|r| r.contains(x, y)) {
             return HitTarget::SysChip;
+        }
+        if let Some(i) = self.gadgets.iter().position(|r| r.contains(x, y)) {
+            return HitTarget::Gadget(i);
         }
         if self.show_desktop.contains(x, y) {
             return HitTarget::ShowDesktop;
@@ -356,6 +430,9 @@ mod tests {
         tray_more: false,
         clustered: true,
         show_sys_chip: true,
+        gadget_count: 0,
+        shell_buttons: false,
+        search_box: None,
     };
 
     #[test]
@@ -395,6 +472,55 @@ mod tests {
         assert!(tight.tray[0].w == 0.0 && tight.tray[29].w > 0.0);
         assert!(!tight.apps.is_empty() && tight.overflow.is_some());
         assert!(tight.center_cluster.x + tight.center_cluster.w <= tight.right_cluster.x);
+    }
+
+    #[test]
+    fn windows_buttons_fit_between_neighbours() {
+        let l = BarLayout::compute(BarSpec { app_count: 4, shell_buttons: true, ..BASE });
+        let (search, bell) = (l.search.unwrap(), l.notifications.unwrap());
+        assert!(l.start.x + l.start.w <= search.x && search.x + search.w <= l.apps[0].x);
+        assert!(l.apps[3].x + l.apps[3].w <= l.center_cluster.x + l.center_cluster.w);
+        assert!(l.clock.x + l.clock.w <= bell.x && bell.x + bell.w <= l.show_desktop.x);
+        assert_eq!(l.hit_test(search.x + 3.0, 20.0), HitTarget::Search);
+        assert_eq!(l.hit_test(bell.x + 3.0, 20.0), HitTarget::Notifications);
+        assert!(BarLayout::compute(BASE).search.is_none());
+    }
+
+    #[test]
+    fn device_batteries_extend_the_left_cluster() {
+        let l = BarLayout::compute(BarSpec { gadget_count: 2, app_count: 3, ..BASE });
+        let (chip, left) = (l.sys_chip.unwrap(), l.left_cluster.unwrap());
+        assert!(chip.x + chip.w <= l.gadgets[0].x && l.gadgets[0].x + GADGET_W <= l.gadgets[1].x);
+        assert!(l.gadgets[1].x + GADGET_W <= left.x + left.w && left.x + left.w <= l.center_cluster.x);
+        assert_eq!(l.hit_test(l.gadgets[1].x + 3.0, 20.0), HitTarget::Gadget(1));
+
+        let alone = BarLayout::compute(BarSpec { gadget_count: 1, show_sys_chip: false, ..BASE });
+        assert_eq!(alone.left_cluster.unwrap().w, GADGET_W + CLUSTER_PAD_X * 2.0);
+        let many = BarLayout::compute(BarSpec { gadget_count: 50, app_count: 9, ..BASE });
+        assert!(many.gadgets.len() < 50 && many.left_cluster.unwrap().w <= 1440.0 / 3.0 + CLUSTER_PAD_X);
+        assert!(!many.apps.is_empty());
+    }
+
+    #[test]
+    fn dock_opens_a_gap_for_the_native_search_box() {
+        let spec = BarSpec { app_count: 5, shell_buttons: true, ..BASE };
+        let l = BarLayout::compute(BarSpec { search_box: Some((500.0, 720.0)), ..spec });
+        let search = l.search.unwrap();
+        assert_eq!((search.x, search.w), (500.0, 220.0));
+        assert!(l.start.x + l.start.w <= 500.0 && l.apps[0].x >= 720.0);
+        assert_eq!(l.apps.len(), 5);
+        let end = l.apps[4].x + l.apps[4].w;
+        assert!(end <= l.center_cluster.x + l.center_cluster.w);
+
+        // Nhiều ứng dụng thì dồn vào nút tràn chứ không đè lên cụm phải.
+        let full = BarLayout::compute(BarSpec { app_count: 60, search_box: Some((500.0, 720.0)), ..spec });
+        assert!(full.overflow.is_some());
+        assert!(full.center_cluster.x + full.center_cluster.w <= full.right_cluster.x);
+        // Không đủ chỗ thì dock giữ nguyên.
+        for search_box in [(20.0, 240.0), (1200.0, 1420.0)] {
+            let l = BarLayout::compute(BarSpec { search_box: Some(search_box), ..spec });
+            assert_eq!(l.start, BarLayout::compute(spec).start);
+        }
     }
 
     #[test]

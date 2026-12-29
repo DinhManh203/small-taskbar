@@ -11,7 +11,10 @@ use taskbar_core::color::{Color, Palette};
 use taskbar_core::config::{Config, Edge};
 use taskbar_core::data::{MenuAction, MenuItem, NetKind, QuickStatus, StatusSnapshot, SystemMetrics, TrayIcon};
 use taskbar_core::groups::AppGroup;
-use taskbar_core::layout::{APP_ICON, APP_SLOT_LABEL_MIN, BarLayout, BarSpec, HitTarget, RectF, TRAY_ICON};
+use taskbar_core::gadgets::Gadget;
+use taskbar_core::layout::{
+    APP_ICON, APP_SLOT_LABEL_MIN, BarLayout, BarSpec, HitTarget, RectF, TRAY_ICON,
+};
 use windows::Foundation::Numerics::{Vector2, Vector3};
 use windows::System::DispatcherQueueController;
 use windows::UI::Color as UiColor;
@@ -26,7 +29,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, RGN_OR, SetWindowRgn,
+    CombineRgn, CreateRectRgn, DeleteObject, HBRUSH, RGN_OR, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -94,16 +97,21 @@ pub struct BarView {
     pub status: StatusSnapshot,
     pub metrics: SystemMetrics,
     pub quick: QuickStatus,
+    /// Pin thiết bị không dây; rỗng khi tắt trong cấu hình.
+    pub gadgets: Vec<Gadget>,
     /// Icon khay luôn hiện trên thanh.
     pub tray: Vec<TrayIcon>,
     /// Icon khay nằm trong bảng sau mũi tên.
     pub tray_rest: Vec<TrayIcon>,
     pub tray_open: bool,
+    /// Mép trái và phải (điểm ảnh màn hình) của ô Search gốc đang nằm ở chỗ dock.
+    pub search_box: Option<(i32, i32)>,
     pub hover: Option<HitTarget>,
 }
 
 impl BarView {
-    fn spec(&self, width: f32) -> BarSpec {
+    /// `bar_x` là mép trái của thanh trên màn hình (điểm ảnh).
+    fn spec(&self, width: f32, bar_x: i32, scale: f32) -> BarSpec {
         BarSpec {
             width,
             height: self.config.height,
@@ -114,6 +122,12 @@ impl BarView {
             tray_more: !self.tray_rest.is_empty(),
             clustered: self.config.clustered,
             show_sys_chip: self.config.show_sys_chip,
+            gadget_count: self.gadgets.len(),
+            shell_buttons: self.config.shell_buttons,
+            search_box: self.search_box.map(|(from, to)| {
+                let local = |x: i32| (x - bar_x) as f32 / scale;
+                (local(from), local(to))
+            }),
         }
     }
 }
@@ -159,7 +173,7 @@ const MK_LBUTTON: usize = 0x0001;
 
 type EventHandler = Box<dyn Fn(BarEvent) -> Option<u32>>;
 type RawHandler = Box<dyn Fn(u32, usize, isize) -> bool>;
-type RgnKey = (bool, i32, i32, i32, i32, i32, i32, i32);
+type RgnKey = (bool, i32, i32, i32, i32, i32, i32);
 
 struct Shown {
     layout: BarLayout,
@@ -348,7 +362,7 @@ impl BarWindow {
         kids.InsertAtTop(&content_visual)?;
         kids.InsertAtTop(&indicator_visual)?;
 
-        let initial_layout = BarLayout::compute(initial.spec(logical_w));
+        let initial_layout = BarLayout::compute(initial.spec(logical_w, x, valid_scale(placement.scale)));
 
         let state = Rc::new(BarState {
             hwnd: Cell::new(hwnd),
@@ -451,7 +465,7 @@ impl BarWindow {
 
     pub fn attach_start(
         &self,
-        username: String,
+        account: taskbar_core::start::Account,
         on_action: impl Fn(taskbar_core::start::StartAction, Option<String>) + 'static,
     ) {
         let st = &self.state;
@@ -459,7 +473,7 @@ impl BarWindow {
             &st.compositor,
             Rc::clone(&st.painter),
             Rc::clone(&st.text),
-            username,
+            account,
             on_action,
         ) {
             *st.start_menu.borrow_mut() = Some(win);
@@ -475,6 +489,12 @@ impl BarWindow {
             on_action,
         ) {
             *st.control_center.borrow_mut() = Some(win);
+        }
+    }
+
+    pub fn set_account(&self, account: taskbar_core::start::Account) {
+        if let Some(sm) = self.state.start_menu.borrow().as_ref() {
+            sm.set_account(account);
         }
     }
 
@@ -500,8 +520,8 @@ impl BarWindow {
         Some((bx + px(r.x), by + px(r.y), bx + px(r.x + r.w), by + px(r.y + r.h)))
     }
 
-    /// Trả về `true` nếu menu Start vừa được mở.
-    pub fn toggle_start(&self) -> bool {
+    /// `finder` mở bảng tìm kiếm thay cho lưới Start. Trả về `true` nếu bảng đang mở.
+    pub fn toggle_start(&self, finder: bool) -> bool {
         let st = &self.state;
         st.hide_tip();
         if let Some(menu) = st.menu.borrow().as_ref() {
@@ -533,9 +553,16 @@ impl BarWindow {
                     scale,
                     smooth_motion: v.config.smooth_motion,
                 },
+                finder,
             );
             sm.is_visible()
         })
+    }
+
+    /// Mở Start (hoặc bảng tìm kiếm) nếu chưa mở và cho nó nhận phím; `true` khi đã nhận được.
+    pub fn focus_start(&self, finder: bool) -> bool {
+        let open = self.state.start_menu.borrow().as_ref().is_some_and(StartWindow::is_visible);
+        (open || self.toggle_start(finder)) && self.state.start_menu.borrow().as_ref().is_some_and(StartWindow::focus)
     }
 
     pub fn toggle_control(&self, panel: Panel) {
@@ -570,6 +597,21 @@ impl BarWindow {
                 (p.mon_x, p.mon_y, p.mon_w, p.mon_h),
                 st.control_style(&v, scale),
             );
+        }
+    }
+
+    /// Đóng mọi bảng và menu của thanh, trước khi mở một bảng gốc của Windows.
+    pub fn close_panels(&self) {
+        let st = &self.state;
+        st.hide_tip();
+        if let Some(menu) = st.menu.borrow().as_ref() {
+            menu.hide();
+        }
+        if let Some(sm) = st.start_menu.borrow().as_ref() {
+            sm.hide();
+        }
+        if let Some(cc) = st.control_center.borrow().as_ref() {
+            cc.hide();
         }
     }
 
@@ -936,7 +978,7 @@ impl BarState {
             // Đổi kích thước hay cấu hình thanh thì vào chỗ ngay, không trượt.
             *self.shown.borrow_mut() = None;
         }
-        let layout = BarLayout::compute(view.spec(logical_w));
+        let layout = BarLayout::compute(view.spec(logical_w, x, scale));
         self.sync_region(&layout);
         *self.layout.borrow_mut() = layout;
         self.render()
@@ -947,7 +989,6 @@ impl BarState {
         let view = self.view.borrow();
         let scale = valid_scale(self.placement.get().scale);
         let (phys_w, phys_h) = self.phys_size.get();
-        let radius_px = (view.config.radius * scale).round() as i32;
         let mut area = target.clone();
         if let Some(old) = self.shown.borrow().as_ref() {
             area.center_cluster = area.center_cluster.union(old.layout.center_cluster);
@@ -958,14 +999,13 @@ impl BarState {
             view.config.clustered,
             phys_w,
             phys_h,
-            radius_px,
             area.left_cluster.map_or(0, |r| px(r.w)),
             px(area.center_cluster.x),
             px(area.center_cluster.w),
             px(area.right_cluster.x),
         );
         if self.last_rgn_key.get() != Some(key) {
-            apply_bar_region(self.hwnd.get(), &area, phys_w, phys_h, scale, radius_px);
+            apply_bar_region(self.hwnd.get(), &area, scale);
             self.last_rgn_key.set(Some(key));
         }
     }
@@ -1135,53 +1175,33 @@ fn compute_rect(p: Placement, cfg: &Config) -> (i32, i32, i32, i32, f32) {
     (x, y, phys_w, phys_h, logical_w)
 }
 
-fn apply_bar_region(
-    hwnd: HWND,
-    layout: &BarLayout,
-    phys_w: i32,
-    phys_h: i32,
-    scale: f32,
-    radius_px: i32,
-) {
-    // SAFETY: Tạo vùng gộp các đảo bo 4 px (hoặc cả thanh) rồi chuyển quyền sở hữu cho Windows qua `SetWindowRgn`.
+/// Vùng cửa sổ chỉ gồm hình chữ nhật của từng cụm: vùng cắt của Windows không khử răng cưa, nên góc bo để
+/// lớp vẽ tự làm.
+fn apply_bar_region(hwnd: HWND, layout: &BarLayout, scale: f32) {
+    // SAFETY: Tạo vùng gộp các cụm rồi chuyển quyền sở hữu cho Windows qua `SetWindowRgn`.
     unsafe {
         if !layout.clustered {
-            let rgn = if radius_px > 0 {
-                CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
-            } else {
-                CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
-            };
-            if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
-                let _ = DeleteObject(rgn.into());
-            }
+            let _ = SetWindowRgn(hwnd, None, false);
             return;
         }
         let make = |r: RectF| {
-            let x0 = (r.x * scale).round() as i32;
-            let y0 = (r.y * scale).round() as i32;
-            let x1 = ((r.x + r.w) * scale).round() as i32 + 1;
-            let y1 = ((r.y + r.h) * scale).round() as i32 + 1;
-            if radius_px > 0 {
-                CreateRoundRectRgn(x0, y0, x1, y1, radius_px * 2, radius_px * 2)
-            } else {
-                CreateRectRgn(x0, y0, x1, y1)
-            }
+            CreateRectRgn(
+                (r.x * scale).floor() as i32,
+                (r.y * scale).floor() as i32,
+                ((r.x + r.w) * scale).ceil() as i32,
+                ((r.y + r.h) * scale).ceil() as i32,
+            )
         };
         let combined = make(layout.center_cluster);
         if combined.is_invalid() {
             return;
         }
-        if let Some(c) = layout.left_cluster {
-            let cr = make(c);
-            if !cr.is_invalid() {
-                let _ = CombineRgn(Some(combined), Some(combined), Some(cr), RGN_OR);
-                let _ = DeleteObject(cr.into());
+        for cluster in layout.left_cluster.into_iter().chain([layout.right_cluster]) {
+            let part = make(cluster);
+            if !part.is_invalid() {
+                let _ = CombineRgn(Some(combined), Some(combined), Some(part), RGN_OR);
+                let _ = DeleteObject(part.into());
             }
-        }
-        let rr = make(layout.right_cluster);
-        if !rr.is_invalid() {
-            let _ = CombineRgn(Some(combined), Some(combined), Some(rr), RGN_OR);
-            let _ = DeleteObject(rr.into());
         }
         if SetWindowRgn(hwnd, Some(combined), false) == 0 {
             let _ = DeleteObject(combined.into());
@@ -1289,6 +1309,18 @@ fn draw_bar(
             &acc_b,
         );
 
+        // Nút Tìm kiếm và Thông báo.
+        for (rect, target, icon, fmt) in [
+            (layout.search, HitTarget::Search, glyph::SEARCH, &text.icon_dock_fmt),
+            (layout.notifications, HitTarget::Notifications, glyph::NOTIFICATIONS, &text.icon_fmt),
+        ] {
+            // Ô Search gốc đang mở tự vẽ kính lúp của nó trong khoảng trống này.
+            if let Some(r) = rect.filter(|r| r.w <= 60.0) {
+                hover(r, glow.of(target));
+                text.draw(rt, icon, fmt, (r.x, r.y, r.w, r.h), &txt_b);
+            }
+        }
+
         // 3. Chip CPU / RAM live (bấm mở Task Manager).
         if let Some(sr) = layout.sys_chip {
             hover(sr, glow.of(HitTarget::SysChip));
@@ -1303,6 +1335,24 @@ fn draw_bar(
             };
             stat(sr.x + 8.0, "CPU", view.metrics.cpu_pct);
             stat(sr.x + 70.0, "RAM", view.metrics.ram_pct);
+        }
+
+        // Pin thiết bị không dây: xanh khi đang sạc, đỏ khi yếu, mờ khi thiết bị ngủ.
+        if !layout.gadgets.is_empty()
+            && let (Some(green), Some(red)) = (solid(rt, Color::rgb(0x6CCB5F)), solid(rt, Color::rgb(0xFF7B72)))
+        {
+            for (i, (r, dev)) in layout.gadgets.iter().zip(&view.gadgets).enumerate() {
+                hover(*r, glow.of(HitTarget::Gadget(i)));
+                let fg = match dev {
+                    d if d.charging => &green,
+                    d if d.low => &red,
+                    d if !d.live => &mut_b,
+                    _ => &txt_b,
+                };
+                text.draw(rt, glyph::gadget(dev.kind), &text.icon_fmt, (r.x + 4.0, r.y, 18.0, r.h), &mut_b);
+                let label = format!("{}%", dev.percent);
+                text.draw(rt, &label, &text.status_fmt, (r.x + 24.0, r.y, r.w - 25.0, r.h), fg);
+            }
         }
 
         // 4. Dock ứng dụng đang mở: icon kèm tên khi đủ chỗ, số cửa sổ khi nhóm có nhiều hơn một.
@@ -1416,7 +1466,10 @@ fn glow_key(target: HitTarget) -> HitTarget {
 fn target_rect(layout: &BarLayout, target: HitTarget) -> Option<RectF> {
     match target {
         HitTarget::Start => Some(layout.start),
+        HitTarget::Search => layout.search,
+        HitTarget::Notifications => layout.notifications,
         HitTarget::SysChip => layout.sys_chip,
+        HitTarget::Gadget(i) => layout.gadgets.get(i).copied(),
         HitTarget::App(i) => layout.apps.get(i).copied(),
         HitTarget::Overflow(_) => layout.overflow,
         HitTarget::Tray(i) => layout.tray.get(i).copied(),
@@ -1443,10 +1496,13 @@ fn tip_text(view: &BarView, target: HitTarget) -> Option<String> {
         }
         HitTarget::Overflow(first) => format!("{} ứng dụng khác", view.apps.len().checked_sub(first)?),
         HitTarget::Start => "Start".into(),
+        HitTarget::Search => "Tìm kiếm".into(),
+        HitTarget::Notifications => "Thông báo".into(),
         HitTarget::SysChip => format!(
             "CPU {}% · RAM {:.1}/{:.1} GB · Mở Task Manager",
             m.cpu_pct, m.ram_used_gb, m.ram_total_gb
         ),
+        HitTarget::Gadget(i) => view.gadgets.get(i)?.describe(),
         HitTarget::Tray(i) => view.tray.get(i)?.label(),
         HitTarget::TrayMore if view.tray_open => return None,
         HitTarget::TrayMore => "Hiện các icon ẩn".into(),

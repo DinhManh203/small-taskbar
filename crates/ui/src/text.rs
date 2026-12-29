@@ -38,6 +38,8 @@ pub struct TextEngine {
     /// Bộ icon hệ thống của Windows, cỡ 14 và cỡ 9 (mũi tên).
     pub icon_fmt: IDWriteTextFormat,
     pub icon_small_fmt: IDWriteTextFormat,
+    /// Nút trên dock, cân với icon ứng dụng.
+    pub icon_dock_fmt: IDWriteTextFormat,
 }
 
 fn load_hanken(factory: &IDWriteFactory) -> Option<(IDWriteInMemoryFontFileLoader, IDWriteFontCollection)> {
@@ -167,6 +169,7 @@ impl TextEngine {
         Ok(Self {
             icon_fmt: icon(14.0)?,
             icon_small_fmt: icon(9.0)?,
+            icon_dock_fmt: icon(18.0)?,
             app_fmt: make(12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
             status_fmt: make(11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
             clock_fmt: make(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,

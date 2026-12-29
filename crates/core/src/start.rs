@@ -1,13 +1,23 @@
 //! Trạng thái, tìm kiếm tiếng Việt không dấu và điều hướng theo mục cho Start Menu riêng.
 
+use std::cmp::Reverse;
+
 use crate::data::Pic;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StartApp {
     pub name: String,
+    /// Tên để mở: `shell:AppsFolder\\<mã ứng dụng>`.
     pub path: String,
-    pub folder: String,
+    /// File thật mà ứng dụng trỏ tới; app Store và trò chơi Steam không có.
+    pub target: Option<String>,
     pub icon: Option<Pic>,
+    /// Icon lớn cho khung chi tiết khi tìm kiếm.
+    pub big_icon: Option<Pic>,
+    /// Mức hay dùng do Windows ghi lại, càng lớn càng được ưu tiên khi tìm.
+    pub usage: u32,
+    /// Hiện trong lưới khi chưa gõ gì; ứng dụng còn lại chỉ hiện khi tìm.
+    pub listed: bool,
     /// Có trong danh sách ghim trên taskbar Windows.
     pub pinned: bool,
     /// Công cụ quản trị/lập trình ít dùng, xếp xuống cuối.
@@ -32,6 +42,8 @@ pub enum PowerKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartAction {
     Launch(usize),
+    RunAsAdmin(usize),
+    OpenLocation(usize),
     OpenSettings,
     Lock,
     Power(PowerKind),
@@ -54,15 +66,80 @@ pub fn fold_vi(s: &str) -> String {
             'đ' => 'd',
             other => other,
         };
-        out.push(base);
+        // Dấu tổ hợp gõ rời (Unicode tổ hợp) thì bỏ luôn.
+        if !('\u{300}'..='\u{36F}').contains(&base) {
+            out.push(base);
+        }
     }
     out
+}
+
+/// Phần tên đã bỏ dấu, tách sẵn để so nhanh theo từng phím gõ.
+#[derive(Clone, Debug, Default)]
+struct SearchKey {
+    name: String,
+    words: Vec<String>,
+    /// Chữ cái đầu các từ: `Visual Studio Code` → `vsc`.
+    initials: String,
+    /// Tên file chạy: `regedit`, `cmd`, `taskmgr`...
+    exe: String,
+}
+
+impl SearchKey {
+    fn new(app: &StartApp) -> Self {
+        let mut words = Vec::new();
+        let mut initials = String::new();
+        for word in app.name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            words.push(fold_vi(word));
+            let mut prev_lower = false;
+            for (at, c) in word.char_indices() {
+                // `WordCraft` tìm được cả bằng `craft`.
+                let starts = at == 0 || (prev_lower && c.is_uppercase());
+                if starts {
+                    initials.push(c);
+                    if at > 0 {
+                        words.push(fold_vi(&word[at..]));
+                    }
+                }
+                prev_lower = c.is_lowercase();
+            }
+        }
+        let file = app.target.as_deref().and_then(|t| t.rsplit(['\\', '/']).next()).unwrap_or("");
+        let stem = fold_vi(file.rsplit_once('.').map_or(file, |(stem, _)| stem));
+        // Trình cập nhật chung (`Update.exe`) không nói lên tên ứng dụng.
+        let exe = if stem == "update" { String::new() } else { stem };
+        Self { name: fold_vi(&app.name), words, initials: fold_vi(&initials), exe }
+    }
+
+    /// Độ khớp với chuỗi đã bỏ dấu, nhỏ là khớp hơn; `None` là không khớp.
+    fn rank(&self, query: &str) -> Option<u8> {
+        if self.name == query || self.exe == query {
+            return Some(0);
+        }
+        if self.name.starts_with(query) {
+            return Some(1);
+        }
+        query.split_whitespace().map(|token| self.rank_token(token)).try_fold(1, |worst, r| Some(worst.max(r?)))
+    }
+
+    fn rank_token(&self, token: &str) -> Option<u8> {
+        if self.words.iter().any(|w| w.starts_with(token)) {
+            return Some(1);
+        }
+        // Một chữ cái thì chỉ so đầu từ, tránh kéo theo gần hết danh sách.
+        token.chars().nth(1)?;
+        if self.initials.starts_with(token) || self.exe.starts_with(token) {
+            return Some(2);
+        }
+        // Giữa từ thì cần ít nhất ba chữ: `ch` không nên ra mọi `Launcher`.
+        (token.chars().nth(2).is_some() && self.name.contains(token)).then_some(3)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct StartState {
     pub apps: Vec<StartApp>,
-    folded: Vec<String>,
+    keys: Vec<SearchKey>,
     pub query: String,
     pub hits: Vec<usize>,
     /// Các mục của lưới khi chưa tìm kiếm; rỗng khi đang tìm.
@@ -71,18 +148,30 @@ pub struct StartState {
     pub scroll: f32,
     /// Lựa chọn chỉ có hiệu lực khi đang tìm hoặc đã dùng phím mũi tên/chuột.
     pub navigating: bool,
+    /// Lệnh đang chọn trong khung chi tiết (phím mũi tên phải khi tìm kiếm).
+    pub action: Option<usize>,
     /// Hàng nút nguồn ở chân menu đang mở.
     pub power_open: bool,
 }
 
 impl StartState {
-    pub fn set_apps(&mut self, apps: Vec<StartApp>) {
-        self.folded = apps
-            .iter()
-            .map(|a| format!("{} {}", fold_vi(&a.name), fold_vi(&a.folder)))
-            .collect();
+    /// Nhận danh sách mới; `false` nếu không có gì đổi. Lựa chọn đang có được giữ nguyên.
+    pub fn set_apps(&mut self, apps: Vec<StartApp>) -> bool {
+        if self.apps == apps {
+            return false;
+        }
+        let keep = if self.selected > 0 { self.hits.get(self.selected).map(|&i| self.apps[i].path.clone()) } else { None };
+        self.keys = apps.iter().map(SearchKey::new).collect();
         self.apps = apps;
         self.refilter();
+        if let Some(at) = keep.and_then(|path| self.hits.iter().position(|&i| self.apps[i].path == path)) {
+            self.selected = at;
+        }
+        true
+    }
+
+    pub fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
     }
 
     pub fn reset_open(&mut self) {
@@ -95,7 +184,8 @@ impl StartState {
         self.scroll = 0.0;
         self.selected = 0;
         self.power_open = false;
-        self.navigating = !self.query.trim().is_empty();
+        self.action = None;
+        self.navigating = self.searching();
         self.refilter();
     }
 
@@ -130,34 +220,21 @@ impl StartState {
         self.sections.clear();
         if q.is_empty() {
             self.add_section("Đã ghim", |a| a.pinned);
-            self.add_section("Ứng dụng", |a| !a.system);
-            self.add_section("Công cụ hệ thống", |a| a.system);
+            self.add_section("Ứng dụng", |a| a.listed && !a.system);
+            self.add_section("Công cụ hệ thống", |a| a.listed && a.system);
         } else {
-            let tokens: Vec<&str> = q.split_whitespace().collect();
-            let mut ranked: Vec<(u8, usize)> = self
+            let mut ranked: Vec<_> = self
                 .apps
                 .iter()
+                .zip(&self.keys)
                 .enumerate()
-                .filter_map(|(i, app)| {
-                    let hay = &self.folded[i];
-                    if !tokens.iter().all(|tok| hay.contains(tok)) {
-                        return None;
-                    }
-                    let name_f = fold_vi(&app.name);
-                    let rank = if name_f.starts_with(&q) {
-                        0
-                    } else if name_f.split_whitespace().any(|word| word.starts_with(tokens[0])) {
-                        1
-                    } else if name_f.contains(&q) {
-                        2
-                    } else {
-                        3
-                    };
-                    Some((rank, i))
+                .filter_map(|(i, (app, key))| {
+                    let rank = key.rank(&q)?;
+                    Some((rank, Reverse(app.usage), app.system, !key.name.starts_with(&q), i))
                 })
                 .collect();
-            ranked.sort_by_key(|&(rank, i)| (rank, i));
-            self.hits.extend(ranked.into_iter().map(|(_, i)| i));
+            ranked.sort_unstable();
+            self.hits.extend(ranked.into_iter().map(|(.., i)| i));
         }
         self.selected = if self.hits.is_empty() {
             0
@@ -182,6 +259,47 @@ impl StartState {
         self.hits.get(self.selected).copied()
     }
 
+    /// Các lệnh trong khung chi tiết của ứng dụng đang chọn.
+    pub fn detail_actions(&self) -> Vec<StartAction> {
+        let Some(i) = self.selected_app() else {
+            return Vec::new();
+        };
+        let mut list = vec![StartAction::Launch(i)];
+        if let Some(target) = &self.apps[i].target {
+            let ext = target.rsplit_once('.').map_or("", |(_, ext)| ext);
+            if ["exe", "msc", "bat", "cmd"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+                list.push(StartAction::RunAsAdmin(i));
+            }
+            list.push(StartAction::OpenLocation(i));
+        }
+        list
+    }
+
+    /// Việc phím Enter sẽ làm.
+    pub fn enter_action(&self) -> Option<StartAction> {
+        match self.action {
+            Some(at) => self.detail_actions().get(at).copied(),
+            None => self.selected_app().map(StartAction::Launch),
+        }
+    }
+
+    /// Phím trái/phải: đi trong lưới, hoặc vào/ra khung chi tiết khi đang tìm.
+    pub fn move_side(&mut self, right: bool) {
+        if self.searching() {
+            self.action = (right && !self.hits.is_empty()).then(|| self.action.unwrap_or(0));
+        } else {
+            self.move_selection(if right { 1 } else { -1 });
+        }
+    }
+
+    /// Chọn một kết quả để xem chi tiết mà chưa mở.
+    pub fn select(&mut self, at: usize) {
+        if at < self.hits.len() {
+            self.selected = at;
+            self.action = None;
+        }
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
         if self.hits.is_empty() {
             return;
@@ -197,6 +315,11 @@ impl StartState {
     /// Lên/xuống một hàng trong lưới, giữ cột và nhảy qua ranh giới giữa các mục.
     pub fn move_row(&mut self, down: bool, cols: usize) {
         if self.sections.is_empty() {
+            if let Some(at) = self.action {
+                let last = self.detail_actions().len().saturating_sub(1);
+                self.action = Some(if down { (at + 1).min(last) } else { at.saturating_sub(1) });
+                return;
+            }
             return self.move_selection(if down { 1 } else { -1 });
         }
         if !std::mem::replace(&mut self.navigating, true) {
@@ -229,14 +352,70 @@ mod tests {
     use super::*;
 
     fn app(name: &str) -> StartApp {
-        StartApp {
-            name: name.into(),
-            path: format!(r"C:\{name}.lnk"),
-            folder: "Apps".into(),
-            icon: None,
-            pinned: false,
-            system: false,
-        }
+        StartApp { name: name.into(), path: name.into(), listed: true, ..Default::default() }
+    }
+
+    fn search(st: &mut StartState, query: &str) -> Vec<String> {
+        st.reset_open();
+        query.chars().for_each(|c| st.push_char(c));
+        st.hits.iter().map(|&i| st.apps[i].name.clone()).collect()
+    }
+
+    #[test]
+    fn search_ranks_like_windows() {
+        let with = |name: &str, target: &str, usage| StartApp {
+            target: (!target.is_empty()).then(|| target.to_string()),
+            usage,
+            listed: false,
+            ..app(name)
+        };
+        let mut st = StartState::default();
+        st.set_apps(vec![
+            with("Character Map", r"C:\Windows\charmap.exe", 0),
+            with("Command Prompt", r"C:\Windows\cmd.exe", 0),
+            with("Discord", r"C:\Discord\Update.exe", 9),
+            with("Google Chrome", r"C:\Google\chrome.exe", 500),
+            with("Registry Editor", r"C:\Windows\regedit.exe", 0),
+            with("Slack", "", 40),
+            with("Visual Studio Code", r"C:\Code\Code.exe", 3),
+            with("WordCraft", r"C:\ArtCraft\wordcraft.exe", 0),
+        ]);
+        // Chưa gõ thì ứng dụng cài thêm không hiện; gõ là tìm ra.
+        assert!(st.hits.is_empty());
+        assert_eq!(search(&mut st, "ch"), ["Google Chrome", "Character Map"]);
+        assert_eq!(search(&mut st, "cmd"), ["Command Prompt"]);
+        assert_eq!(search(&mut st, "regedit"), ["Registry Editor"]);
+        assert_eq!(search(&mut st, "vsc"), ["Visual Studio Code"]);
+        assert_eq!(search(&mut st, "vs code"), ["Visual Studio Code"]);
+        assert_eq!(search(&mut st, "craft"), ["WordCraft"]);
+        assert!(search(&mut st, "update").is_empty());
+        assert_eq!(search(&mut st, "l"), [""; 0]);
+        assert_eq!(search(&mut st, "is"), [""; 0]);
+        assert_eq!(search(&mut st, "cor"), ["Discord"]);
+    }
+
+    #[test]
+    fn detail_actions_follow_keys_and_app_kind() {
+        let mut st = StartState::default();
+        let chrome = StartApp { target: Some(r"C:\chrome.exe".into()), ..app("Chrome") };
+        st.set_apps(vec![chrome, app("Chess")]);
+        search(&mut st, "ch");
+        assert_eq!(st.enter_action(), Some(StartAction::Launch(0)));
+        st.move_side(true);
+        st.move_row(true, 6);
+        assert_eq!(st.enter_action(), Some(StartAction::RunAsAdmin(0)));
+        st.move_row(true, 6);
+        st.move_row(true, 6);
+        assert_eq!(st.enter_action(), Some(StartAction::OpenLocation(0)));
+        st.move_side(false);
+        st.move_row(true, 6);
+        assert_eq!(st.detail_actions(), [StartAction::Launch(1)]);
+
+        // Danh sách quét lại giữa chừng không làm nhảy lựa chọn.
+        let fresh = vec![app("Checkers"), app("Chess"), app("Chrome")];
+        assert!(st.set_apps(fresh.clone()));
+        assert_eq!(st.enter_action(), Some(StartAction::Launch(1)));
+        assert!(!st.set_apps(fresh));
     }
 
     #[test]

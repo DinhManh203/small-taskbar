@@ -138,9 +138,9 @@ fn window_hicon(hwnd: HWND) -> Option<HICON> {
     None
 }
 
-/// Trích icon từ đường dẫn file/shortcut (`.exe`, `.lnk`, ...) hoặc tên `shell:AppsFolder\...`, trả về `Pic` BGRA cỡ `target_px`.
-pub fn path_icon_pic(path: &str, target_px: u32) -> Option<Pic> {
-    exe_icon(path).and_then(|h| hicon_to_pic(h.0, target_px))
+/// Trích icon từ đường dẫn file/shortcut hoặc tên `shell:AppsFolder\...` ở hai cỡ (điểm ảnh).
+pub(crate) fn path_icon_pair(path: &str, (small, big): (u32, u32)) -> (Option<Pic>, Option<Pic>) {
+    exe_icon(path).map_or((None, None), |h| (hicon_to_pic(h.0, small), hicon_to_pic(h.0, big)))
 }
 
 /// Icon 48 px của một mục Shell, lấy từ image list hệ thống nên không dính mũi tên shortcut.

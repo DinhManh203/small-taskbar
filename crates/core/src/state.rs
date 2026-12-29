@@ -52,7 +52,8 @@ pub struct Update {
     pub repaint: bool,
     pub relayout: bool,
     pub sync_appbar: bool,
-    pub sync_taskbar: bool,
+    /// Bật/tắt lại khay hệ thống, phím tắt và phím Windows theo cấu hình.
+    pub sync_shell: bool,
     pub sync_glass: bool,
     pub save_config: bool,
     pub exit: bool,
@@ -206,7 +207,8 @@ impl AppState {
                     || (self.config.height - cfg.height).abs() > 0.01
                     || (self.config.gap - cfg.gap).abs() > 0.01
                     || (self.config.apron - cfg.apron).abs() > 0.01;
-                let sync_taskbar = self.config.hide_windows_taskbar != cfg.hide_windows_taskbar;
+                let shell = |c: &Config| (c.show_tray, c.enable_hotkeys, c.custom_start_menu);
+                let sync_shell = shell(&self.config) != shell(&cfg);
                 let relayout = sync_appbar
                     || self.config.full_width != cfg.full_width
                     || (self.config.width - cfg.width).abs() > 0.01
@@ -218,7 +220,7 @@ impl AppState {
                     repaint: true,
                     relayout,
                     sync_appbar,
-                    sync_taskbar,
+                    sync_shell,
                     sync_glass: true,
                     ..Default::default()
                 }
@@ -264,14 +266,6 @@ impl AppState {
                         ..Default::default()
                     }
                 }
-                MenuAction::ToggleMotion => {
-                    self.config.smooth_motion = !self.config.smooth_motion;
-                    Update {
-                        repaint: true,
-                        save_config: true,
-                        ..Default::default()
-                    }
-                }
                 MenuAction::CycleTheme => {
                     self.config.theme = match self.config.theme {
                         ThemeMode::Translucent => ThemeMode::Solid,
@@ -302,30 +296,14 @@ impl AppState {
                         ..Default::default()
                     }
                 }
-                MenuAction::ToggleHideTaskbar => {
-                    self.config.hide_windows_taskbar = !self.config.hide_windows_taskbar;
-                    Update {
-                        sync_taskbar: true,
-                        sync_appbar: true,
-                        save_config: true,
-                        ..Default::default()
-                    }
-                }
-                MenuAction::ToggleCustomStart => {
-                    self.config.custom_start_menu = !self.config.custom_start_menu;
-                    Update {
-                        sync_taskbar: true,
-                        save_config: true,
-                        ..Default::default()
-                    }
-                }
                 MenuAction::Exit => Update { exit: true, ..Default::default() },
                 _ => Update::default(),
             },
         }
     }
 
-    pub fn bar_menu(&self) -> Vec<MenuItem> {
+    /// Menu của thanh. `autostart` đọc thẳng từ Windows vì người dùng có thể đổi trong Task Manager.
+    pub fn bar_menu(&self, autostart: bool) -> Vec<MenuItem> {
         let c = &self.config;
         let item = |label: &str, checked, separator_before, action| MenuItem {
             label: label.into(),
@@ -336,16 +314,14 @@ impl AppState {
         };
         let move_to = if c.edge == Edge::Top { "Chuyển xuống mép dưới" } else { "Chuyển lên mép trên" };
         vec![
-            item(&format!("Nền: {}", c.theme.label()), None, false, MenuAction::CycleTheme),
-            item(move_to, None, false, MenuAction::ToggleEdge),
-            item("Tách thành cụm nổi", Some(c.clustered), true, MenuAction::ToggleClustered),
-            item("Viền mảnh", Some(c.show_border), false, MenuAction::ToggleBorder),
-            item("Chuyển động êm", Some(c.smooth_motion), false, MenuAction::ToggleMotion),
-            item("CPU / RAM", Some(c.show_sys_chip), true, MenuAction::ToggleSysChip),
+            item("Khởi động cùng Windows", Some(autostart), false, MenuAction::ToggleAutostart),
+            item("Gom cửa sổ cùng ứng dụng", Some(c.group_windows), true, MenuAction::ToggleGroupWindows),
+            item("CPU / RAM", Some(c.show_sys_chip), false, MenuAction::ToggleSysChip),
             item("Giây trên đồng hồ", Some(c.show_seconds), false, MenuAction::ToggleSeconds),
-            item("Gom cửa sổ cùng ứng dụng", Some(c.group_windows), false, MenuAction::ToggleGroupWindows),
-            item("Ẩn taskbar Windows", Some(c.hide_windows_taskbar), true, MenuAction::ToggleHideTaskbar),
-            item("Start Menu riêng", Some(c.custom_start_menu), false, MenuAction::ToggleCustomStart),
+            item(&format!("Nền: {}", c.theme.label()), None, true, MenuAction::CycleTheme),
+            item(move_to, None, false, MenuAction::ToggleEdge),
+            item("Tách thành cụm nổi", Some(c.clustered), false, MenuAction::ToggleClustered),
+            item("Viền mảnh", Some(c.show_border), false, MenuAction::ToggleBorder),
             item("Mở file cấu hình", None, true, MenuAction::OpenConfig),
             item("Tải lại cấu hình", None, false, MenuAction::ReloadConfig),
             item("Thoát và trả lại taskbar", None, true, MenuAction::Exit),
@@ -451,6 +427,17 @@ mod tests {
 
         assert!(st.on(Action::MenuCommand(MenuAction::ToggleGroupWindows), true).save_config);
         assert_eq!(st.apps.len(), 3);
+    }
+
+    #[test]
+    fn shell_settings_resync_from_file() {
+        let mut st = AppState::new(Config::default(), sample(10, 0), true);
+        assert_eq!(st.bar_menu(true)[0].checked, Some(true));
+        assert_eq!(st.bar_menu(false)[0].checked, Some(false));
+        let no_tray = Config { show_tray: false, ..Config::default() };
+        assert!(st.on(Action::ApplyConfig(no_tray), true).sync_shell);
+        assert!(st.on(Action::ApplyConfig(Config::default()), true).sync_shell);
+        assert!(!st.on(Action::ApplyConfig(Config::default()), true).sync_shell);
     }
 
     #[test]

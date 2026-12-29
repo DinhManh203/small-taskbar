@@ -92,6 +92,8 @@ pub const SHOW_DESKTOP_W: f32 = 8.0;
 /// Cỡ icon ứng dụng (DIP) trên thanh và trong Start Menu, bằng taskbar Windows 11. Icon được thu sẵn về
 /// đúng số điểm ảnh này nên mọi nơi vẽ phải dùng chung cỡ để giữ nét.
 pub const APP_ICON: f32 = 24.0;
+/// Icon lớn trong khung chi tiết của ô tìm kiếm.
+pub const DETAIL_ICON: f32 = 48.0;
 /// Từ bề rộng này trở lên nút mới hiện tên cạnh icon.
 pub const APP_SLOT_LABEL_MIN: f32 = 96.0;
 const APP_SLOT_ICON: f32 = 40.0;

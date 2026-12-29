@@ -51,6 +51,8 @@ version = "0.3.0"
 dependencies = [
  "taskbar-core",
  "windows",
+ "windows-collections",
+ "windows-core",
 ]
 
 [[package]]

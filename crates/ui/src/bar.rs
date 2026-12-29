@@ -484,6 +484,12 @@ impl BarWindow {
         }
     }
 
+    pub fn set_page_data(&self, data: taskbar_core::pages::PageData) {
+        if let Some(cc) = self.state.control_center.borrow().as_ref() {
+            cc.set_page_data(data);
+        }
+    }
+
     /// Khung của một nút trên màn hình: trái, trên, phải, dưới (điểm ảnh).
     pub fn screen_rect(&self, target: HitTarget) -> Option<(i32, i32, i32, i32)> {
         let st = &self.state;
@@ -494,7 +500,8 @@ impl BarWindow {
         Some((bx + px(r.x), by + px(r.y), bx + px(r.x + r.w), by + px(r.y + r.h)))
     }
 
-    pub fn toggle_start(&self) {
+    /// Trả về `true` nếu menu Start vừa được mở.
+    pub fn toggle_start(&self) -> bool {
         let st = &self.state;
         st.hide_tip();
         if let Some(menu) = st.menu.borrow().as_ref() {
@@ -511,7 +518,8 @@ impl BarWindow {
             Edge::Top => (bar_r.1 + bar_r.3, false),
             Edge::Bottom => (bar_r.1, true),
         };
-        if let Some(sm) = st.start_menu.borrow().as_ref() {
+        let menu = st.start_menu.borrow();
+        menu.as_ref().is_some_and(|sm| {
             sm.toggle(
                 anchor_y,
                 above,
@@ -526,7 +534,8 @@ impl BarWindow {
                     smooth_motion: v.config.smooth_motion,
                 },
             );
-        }
+            sm.is_visible()
+        })
     }
 
     pub fn toggle_control(&self, panel: Panel) {

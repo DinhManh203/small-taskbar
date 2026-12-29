@@ -1,23 +1,30 @@
-//! Quét danh sách ứng dụng Start Menu thật (`.lnk` và app Store) kèm icon và lệnh nguồn an toàn.
+//! Quét danh sách ứng dụng của Windows (`shell:AppsFolder`) kèm icon, mức hay dùng và lệnh nguồn an toàn.
 
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 
+use taskbar_core::data::Pic;
 use taskbar_core::start::{PowerKind, StartApp, fold_vi};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_EnumItems, FOLDERID_CommonPrograms, FOLDERID_Programs, FOLDERID_RoamingAppData, IEnumShellItems, IShellItem,
-    KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderPath, SIGDN,
-    SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, ShellExecuteW,
+    BHID_EnumItems, FOLDERID_RoamingAppData, IEnumShellItems, IShellItem, IShellItem2, KF_FLAG_DEFAULT,
+    SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+    SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, Interface, w};
 
-use crate::icons;
+use crate::{icons, usage};
 
 fn known_dir(id: &windows::core::GUID) -> Option<PathBuf> {
     // SAFETY: Chuỗi đường dẫn do Shell cấp, sao chép xong giải phóng bằng `CoTaskMemFree`.
@@ -36,80 +43,17 @@ fn is_noise(name: &str) -> bool {
         .any(|pat| low.contains(pat))
 }
 
-fn walk_links(dir: &Path, root: &Path, icon_px: u32, seen: &mut HashSet<String>, out: &mut Vec<StartApp>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            walk_links(&path, root, icon_px, seen, out);
-            continue;
-        }
-        let is_lnk = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"));
-        if !is_lnk {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let name = stem.trim();
-        if name.is_empty() || is_noise(name) {
-            continue;
-        }
-        let key = name.to_lowercase();
-        if !seen.insert(key) {
-            continue;
-        }
-        let folder = path
-            .parent()
-            .and_then(|p| p.strip_prefix(root).ok())
-            .and_then(|rel| rel.components().next())
-            .and_then(|c| c.as_os_str().to_str())
-            .unwrap_or("")
-            .to_string();
-        let path_str = path.to_string_lossy().into_owned();
-        let icon = icons::path_icon_pic(&path_str, icon_px);
-        out.push(StartApp {
-            name: name.to_string(),
-            path: path_str,
-            system: is_system_tool(name, &folder),
-            pinned: false,
-            folder,
-            icon,
-        });
-    }
-}
-
-fn is_system_tool(name: &str, folder: &str) -> bool {
-    const FOLDERS: [&str; 6] = [
-        "Administrative Tools",
-        "System Tools",
-        "Windows Kits",
-        "Windows PowerShell",
-        "Accessibility",
-        "Windows System",
-    ];
-    name == "Administrative Tools" || FOLDERS.contains(&folder)
-}
-
-/// Đánh dấu app đang ghim trên taskbar Windows; app chỉ có ở đó (File Explorer) được thêm mới.
-fn mark_pinned(icon_px: u32, out: &mut Vec<StartApp>) {
-    let Some(roaming) = known_dir(&FOLDERID_RoamingAppData) else {
-        return;
-    };
-    let dir = roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
-    let mut pins = Vec::new();
-    walk_links(&dir, &dir, icon_px, &mut HashSet::new(), &mut pins);
-    for pin in pins {
-        match out.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&pin.name)) {
-            Some(app) => app.pinned = true,
-            None => out.push(StartApp { pinned: true, ..pin }),
-        }
-    }
+/// Tên các ứng dụng đang ghim trên taskbar Windows, viết thường.
+fn pinned_names() -> HashSet<String> {
+    let dir = known_dir(&FOLDERID_RoamingAppData)
+        .map(|roaming| roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+    let entries = dir.and_then(|d| fs::read_dir(d).ok());
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_lowercase()))
+        .collect()
 }
 
 fn item_name(item: &IShellItem, kind: SIGDN) -> Option<String> {
@@ -156,13 +100,61 @@ fn is_default_app(aumid: &str) -> bool {
     DEFAULT_APPS.iter().any(|id| id.eq_ignore_ascii_case(package))
 }
 
-/// App Store/UWP: có `!` trong AUMID và không kèm file `.lnk`.
-fn is_store_app(aumid: &str) -> bool {
-    aumid.contains('!')
+/// Mục trong Start Menu nhưng không phải ứng dụng: trang web, tài liệu đi kèm.
+fn is_document(id: &str) -> bool {
+    let low = id.to_ascii_lowercase();
+    low.starts_with("http:")
+        || low.starts_with("https:")
+        || [".url", ".txt", ".htm", ".html", ".chm", ".pdf", ".rtf"].iter().any(|ext| low.ends_with(ext))
 }
 
-/// Liệt kê `shell:AppsFolder`, chỉ lấy ứng dụng có AUMID thoả `keep`.
-fn scan_apps_folder(keep: fn(&str) -> bool, icon_px: u32, seen: &mut HashSet<String>, out: &mut Vec<StartApp>) {
+/// Công cụ quản trị/lập trình ít dùng: nằm trong thư mục Windows hoặc bộ Windows Kits.
+fn is_system_tool(target: &str) -> bool {
+    let low = target.to_lowercase();
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase();
+    low.starts_with(&format!(r"{windir}\")) || low.contains(r"\windows kits\")
+}
+
+/// File mà lối tắt trỏ tới; bỏ qua địa chỉ như `steam://`.
+fn link_target(item: &IShellItem) -> Option<String> {
+    // SAFETY: Chuỗi do Shell cấp, sao chép xong giải phóng bằng `CoTaskMemFree`.
+    let target = unsafe {
+        let raw = item.cast::<IShellItem2>().ok()?.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let text = raw.to_string().ok();
+        CoTaskMemFree(Some(raw.0.cast()));
+        text?
+    };
+    (target.as_bytes().get(1) == Some(&b':')).then_some(target)
+}
+
+type Icons = (Option<Pic>, Option<Pic>);
+type IconMemory = HashMap<(String, u32, u32), Icons>;
+
+/// Gắn icon cho các ứng dụng thoả `pick`, nhớ lại giữa các lần quét. `load = false` chỉ lấy từ bộ nhớ.
+fn attach_icons(apps: &mut [StartApp], sizes: (u32, u32), load: bool, pick: fn(&StartApp) -> bool) {
+    static MEMORY: Mutex<Option<IconMemory>> = Mutex::new(None);
+    for app in apps.iter_mut().filter(|a| a.icon.is_none() && pick(a)) {
+        let key = (app.path.clone(), sizes.0, sizes.1);
+        let known = MEMORY.lock().ok().and_then(|m| m.as_ref()?.get(&key).cloned());
+        let icons = match known {
+            Some(icons) => icons,
+            None if load => {
+                let icons = icons::path_icon_pair(&app.path, sizes);
+                if icons.0.is_some()
+                    && let Ok(mut memory) = MEMORY.lock()
+                {
+                    memory.get_or_insert_default().insert(key, icons.clone());
+                }
+                icons
+            }
+            None => continue,
+        };
+        (app.icon, app.big_icon) = icons;
+    }
+}
+
+/// Liệt kê `shell:AppsFolder`, đúng danh sách mà ô tìm kiếm của Windows dùng.
+fn scan_apps_folder(all: bool) -> Vec<StartApp> {
     // SAFETY: Duyệt thư mục ảo của Shell trên luồng quét đã khởi tạo COM.
     let items: Option<IEnumShellItems> = unsafe {
         SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None)
@@ -170,58 +162,69 @@ fn scan_apps_folder(keep: fn(&str) -> bool, icon_px: u32, seen: &mut HashSet<Str
             .ok()
     };
     let Some(items) = items else {
-        return;
+        return Vec::new();
     };
+    let usage = usage::load();
+    let pins = if all { pinned_names() } else { HashSet::new() };
+    let mut out = Vec::new();
     loop {
         let mut slot = [None];
         // SAFETY: `slot` nhận tối đa một phần tử mỗi lượt.
         if unsafe { items.Next(&mut slot, None) }.is_err() {
-            return;
+            break;
         }
         let Some(item) = slot[0].take() else {
-            return;
+            break;
         };
-        let (Some(name), Some(aumid)) = (
+        let (Some(name), Some(id)) = (
             item_name(&item, SIGDN_NORMALDISPLAY),
             item_name(&item, SIGDN_PARENTRELATIVEPARSING),
         ) else {
             continue;
         };
-        if !keep(&aumid) || is_noise(&name) || !seen.insert(name.to_lowercase()) {
+        if is_noise(&name) || is_document(&id) {
             continue;
         }
-        let path = format!(r"shell:AppsFolder\{aumid}");
-        let icon = icons::path_icon_pic(&path, icon_px);
-        out.push(StartApp { name, path, folder: String::new(), icon, pinned: false, system: false });
+        let target = link_target(&item);
+        let default = is_default_app(&id);
+        let used = |key: &str| usage.get(&key.to_lowercase()).copied().unwrap_or(0);
+        out.push(StartApp {
+            usage: used(&id).max(target.as_deref().map_or(0, used)),
+            pinned: pins.contains(&name.to_lowercase()),
+            system: !default && target.as_deref().is_some_and(is_system_tool),
+            listed: all || default,
+            path: format!(r"shell:AppsFolder\{id}"),
+            name,
+            target,
+            icon: None,
+            big_icon: None,
+        });
     }
+    out
 }
 
-/// Danh sách cho Start Menu, sắp theo bảng chữ cái không dấu: chỉ ứng dụng có sẵn của Windows, hoặc
-/// (`all`) mọi shortcut trong Start Menu hệ thống/người dùng cùng app Store.
-pub fn scan_start_apps(all: bool, icon_px: u32) -> Vec<StartApp> {
-    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+/// Danh sách cho Start Menu, sắp theo bảng chữ cái không dấu. Lưới chỉ hiện ứng dụng có sẵn của
+/// Windows (`all` thì hiện hết), còn tìm kiếm luôn thấy mọi ứng dụng trên máy. Lần đầu nạp icon hơi
+/// lâu nên `publish` được gọi hai lần: khi lưới đã đủ icon, rồi khi mọi ứng dụng đã đủ.
+pub fn scan_start_apps(all: bool, sizes: (u32, u32), publish: impl Fn(Vec<StartApp>)) {
     // SAFETY: Khởi tạo COM STA trên luồng quét để `SHGetFileInfoW` lấy icon ổn định;
     // chỉ gọi `CoUninitialize` khi chính hàm này khởi tạo thành công.
     let uninit = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    if all {
-        for id in [&FOLDERID_Programs, &FOLDERID_CommonPrograms] {
-            if let Some(root) = known_dir(id) {
-                walk_links(&root, &root, icon_px, &mut seen, &mut out);
-            }
-        }
-        scan_apps_folder(is_store_app, icon_px, &mut seen, &mut out);
-        mark_pinned(icon_px, &mut out);
-    } else {
-        scan_apps_folder(is_default_app, icon_px, &mut seen, &mut out);
+    let mut out = scan_apps_folder(all);
+    // Trùng tên thì giữ bản đang hiện trong lưới, rồi tới bản hay dùng hơn.
+    out.sort_by_cached_key(|a| (fold_vi(&a.name), !a.listed, Reverse(a.usage)));
+    out.dedup_by(|b, a| a.name.to_lowercase() == b.name.to_lowercase());
+    attach_icons(&mut out, sizes, false, |_| true);
+    attach_icons(&mut out, sizes, true, |a| a.listed);
+    if out.iter().any(|a| a.icon.is_none()) {
+        publish(out.clone());
+        attach_icons(&mut out, sizes, true, |_| true);
     }
-    out.sort_by_cached_key(|a| fold_vi(&a.name));
+    publish(out);
     if uninit {
         // SAFETY: Khớp 1-1 với `CoInitializeEx` phía trên trên cùng luồng.
         unsafe { CoUninitialize() };
     }
-    out
 }
 
 pub fn launch(path: &str) {
@@ -230,6 +233,53 @@ pub fn launch(path: &str) {
     unsafe {
         let _ = ShellExecuteW(None, w!("open"), &target, None, None, SW_SHOWNORMAL);
     }
+}
+
+/// Chạy việc của Shell ở luồng riêng: hộp thoại hỏi quyền có thể chờ lâu, không được làm đứng thanh.
+fn on_shell_thread(path: &str, work: fn(*const ITEMIDLIST)) {
+    let name = HSTRING::from(path);
+    std::thread::spawn(move || {
+        // SAFETY: COM được khởi tạo/kết thúc theo cặp trên luồng này; `pidl` luôn được giải phóng.
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(&name, None, &mut pidl, 0, None).is_ok() {
+                work(pidl);
+                CoTaskMemFree(Some(pidl.cast()));
+            }
+            if com {
+                CoUninitialize();
+            }
+        }
+    });
+}
+
+/// Mở với quyền quản trị; Windows tự hỏi xác nhận (UAC).
+pub fn run_as_admin(path: &str) {
+    on_shell_thread(path, |pidl| {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC,
+            lpVerb: w!("runas"),
+            lpIDList: pidl.cast_mut().cast(),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: `info` điền đủ trường, `pidl` sống suốt lời gọi.
+        unsafe {
+            let _ = ShellExecuteExW(&mut info);
+        }
+    });
+}
+
+/// Mở thư mục chứa file và chọn sẵn file đó.
+pub fn open_location(target: &str) {
+    on_shell_thread(target, |pidl| {
+        // SAFETY: `pidl` là đường dẫn đầy đủ của file, sống suốt lời gọi.
+        unsafe {
+            let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+        }
+    });
 }
 
 /// Mở một trang Cài đặt Windows, ví dụ `ms-settings:bluetooth`.
@@ -289,6 +339,34 @@ mod tests {
         }
         for id in ["Chrome", "Microsoft.VisualStudioCode", "Claude_pzs8sxrjxfjjc!Claude", "com.vng.zalo"] {
             assert!(!is_default_app(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn skips_documents_and_marks_system_tools() {
+        assert!(is_document("https://gitforwindows.org/faq"));
+        assert!(is_document(r"{6D809377-6AF0-444B-8957-A3773F02200E}\WinRAR\WinRAR.chm"));
+        assert!(!is_document("steam://rungameid/105600"));
+        assert!(!is_document(r"C:\Zalo\Zalo.exe"));
+        assert!(is_system_tool(r"C:\WINDOWS\regedit.exe"));
+        assert!(!is_system_tool(r"C:\Program Files\OBS\obs64.exe"));
+    }
+
+    /// Chạy tay: `cargo test -p taskbar-platform lists_real_apps -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "đọc danh sách ứng dụng thật của máy"]
+    fn lists_real_apps() {
+        for round in 0..2 {
+            let start = std::time::Instant::now();
+            scan_start_apps(false, (24, 48), |apps| {
+                let no_icon = apps.iter().filter(|a| a.icon.is_none()).count();
+                println!("lượt {round}: {} ứng dụng, {no_icon} thiếu icon, {:?}", apps.len(), start.elapsed());
+                let mut top: Vec<_> = apps.iter().map(|a| (a.usage, a.name.as_str())).collect();
+                top.sort_unstable_by(|a, b| b.cmp(a));
+                println!("hay dùng: {:?}", &top[..8]);
+                assert!(top[0].0 > 0);
+                assert!(apps.iter().any(|a| a.listed) && apps.iter().any(|a| !a.listed));
+            });
         }
     }
 }

@@ -163,6 +163,11 @@ pub fn reveal(hwnd: HWND, comp: &Compositor, root: &impl Interface, slide: f32, 
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_FADE_OUT);
     }
+    enter(comp, root, (0.0, slide), smooth);
+}
+
+/// Cho một lớp hình hiện dần và trượt từ `(x, y)` điểm ảnh về đúng chỗ.
+pub fn enter(comp: &Compositor, root: &impl Interface, (x, y): (f32, f32), smooth: bool) {
     let Ok(root) = &root.cast::<Visual>() else {
         return;
     };
@@ -174,7 +179,7 @@ pub fn reveal(hwnd: HWND, comp: &Compositor, root: &impl Interface, slide: f32, 
         let _ = root.SetOffset(Vector3::zero());
         return;
     }
-    let _ = root.SetOffset(Vector3 { x: 0.0, y: slide, z: 0.0 });
+    let _ = root.SetOffset(Vector3 { x, y, z: 0.0 });
     let slid = comp.CreateSpringVector3Animation().and_then(|anim| {
         anim.SetPeriod(spring::period(0.24))?;
         anim.SetDampingRatio(if smooth { 1.0 } else { 0.80 })?;

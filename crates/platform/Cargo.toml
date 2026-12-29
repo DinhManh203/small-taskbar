@@ -10,3 +10,5 @@ workspace = true
 [dependencies]
 taskbar-core.workspace = true
 windows.workspace = true
+windows-collections = "0.101.0"
+windows-core = "0.101.0"

@@ -46,8 +46,6 @@ pub struct Config {
     pub show_border: bool,
     /// Đăng ký AppBar để chừa vùng làm việc cho thanh.
     pub reserve_space: bool,
-    /// Ẩn taskbar Windows an toàn (kèm `guard.json` + tiến trình canh chừng + `--restore`).
-    pub hide_windows_taskbar: bool,
     /// Hiển thị giây trên đồng hồ.
     pub show_seconds: bool,
     /// Dáng cụm nổi kiểu Pilune (3 đảo 4 px tách nhau) thay vì một dải liền.
@@ -58,7 +56,7 @@ pub struct Config {
     pub group_windows: bool,
     /// Hiện tên cạnh icon ứng dụng trên thanh khi đủ chỗ.
     pub app_labels: bool,
-    /// Hiện icon ứng dụng chạy nền (khay hệ thống) ở góc phải khi taskbar Windows đang ẩn.
+    /// Hiện icon ứng dụng chạy nền (khay hệ thống) ở góc phải.
     pub show_tray: bool,
     /// Chế độ nền giao diện. Mặc định `Translucent` (kính mờ trong suốt).
     pub theme: ThemeMode,
@@ -68,11 +66,11 @@ pub struct Config {
     pub glass_opacity: f32,
     /// Tự lấy màu nhấn theo hình nền màn hình chính.
     pub follow_wallpaper_accent: bool,
-    /// Phím tắt toàn cục `Win+1..9` khi taskbar Windows đang ẩn.
+    /// Phím tắt toàn cục `Win+1..9`.
     pub enable_hotkeys: bool,
     /// Dùng Start Menu riêng của TaskbarUI (bo góc 4 px, không viền, Translucent).
     pub custom_start_menu: bool,
-    /// Start Menu hiện mọi ứng dụng trên máy; tắt thì chỉ hiện ứng dụng có sẵn của Windows.
+    /// Lưới Start hiện mọi ứng dụng trên máy; tắt thì chỉ hiện ứng dụng có sẵn của Windows. Tìm kiếm luôn thấy mọi ứng dụng.
     pub start_all_apps: bool,
     /// Kiểu chuyển động êm (không nảy quá đích) thay vì lò xo nảy nhẹ.
     pub smooth_motion: bool,
@@ -90,7 +88,6 @@ impl Default for Config {
             radius: 4.0,
             show_border: false,
             reserve_space: true,
-            hide_windows_taskbar: true,
             show_seconds: true,
             clustered: true,
             show_sys_chip: true,
@@ -170,7 +167,6 @@ impl Config {
                 ("bar", "radius") => parse_f32(val, 0.0, 24.0, &mut cfg.radius),
                 ("bar", "show_border") => parse_bool(val, &mut cfg.show_border),
                 ("bar", "reserve_space") => parse_bool(val, &mut cfg.reserve_space),
-                ("bar", "hide_windows_taskbar") => parse_bool(val, &mut cfg.hide_windows_taskbar),
                 ("bar", "show_seconds") => parse_bool(val, &mut cfg.show_seconds),
                 ("bar", "clustered") => parse_bool(val, &mut cfg.clustered),
                 ("bar", "show_sys_chip") => parse_bool(val, &mut cfg.show_sys_chip),
@@ -210,7 +206,6 @@ impl Config {
              radius = {:.0}\n\
              show_border = {}\n\
              reserve_space = {}\n\
-             hide_windows_taskbar = {}\n\
              show_seconds = {}\n\
              clustered = {}\n\
              show_sys_chip = {}\n\
@@ -239,7 +234,6 @@ impl Config {
             self.radius,
             self.show_border,
             self.reserve_space,
-            self.hide_windows_taskbar,
             self.show_seconds,
             self.clustered,
             self.show_sys_chip,

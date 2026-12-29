@@ -12,7 +12,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use taskbar_core::data::{MenuAction, QuickStatus, RadioKind, RadioStatus, TrayMouse};
-use taskbar_core::layout::{APP_ICON, HitTarget, TRAY_ICON};
+use taskbar_core::layout::{APP_ICON, DETAIL_ICON, HitTarget, TRAY_ICON};
+use taskbar_core::pages::PageData;
 use taskbar_core::start::{StartAction, StartApp};
 use taskbar_core::state::{Action, AppState, Update};
 use taskbar_platform::appbar::{AppBar, Band};
@@ -20,9 +21,10 @@ use taskbar_platform::apps::{self, AppWatcher};
 use taskbar_platform::display::MonitorRect;
 use taskbar_platform::hotkeys::{self, Hotkeys};
 use taskbar_platform::icons::IconCache;
+use taskbar_platform::pages::PageWorker;
 use taskbar_platform::tray::{self, TrayHost};
 use taskbar_platform::taskbar::{self, TaskbarHider};
-use taskbar_platform::{clock, config_file, quick, start_apps, status, sysinfo, wallpaper};
+use taskbar_platform::{autostart, clock, config_file, quick, start_apps, status, sysinfo, wallpaper};
 use taskbar_ui::{BarEvent, BarView, BarWindow, ControlAction, Panel, Placement};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
@@ -30,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 const WM_APP_START_APPS_READY: u32 = WM_APP + 6;
 const WM_APP_QUICK_READY: u32 = WM_APP + 7;
 const WM_APP_RESYNC: u32 = WM_APP + 8;
+const WM_APP_PAGE_READY: u32 = WM_APP + 11;
 
 /// Windows nhả chỗ của taskbar gốc chậm hơn lúc thanh khởi động, nên xin lại vị trí sau đó để
 /// thanh không bị đẩy lên một nấc.
@@ -47,6 +50,29 @@ fn resync_after_startup(notify: isize) {
 }
 
 type QuickSlot = Arc<Mutex<Option<QuickStatus>>>;
+/// Trả lời của các trang con chờ luồng UI nhận.
+type PageSlot = Arc<Mutex<Vec<PageData>>>;
+
+/// Việc với bộ thu phát cần làm trước khi đọc lại trạng thái.
+enum RadioTask {
+    Set(RadioKind, bool),
+    Airplane(bool),
+}
+
+fn start_page_worker(slot: &PageSlot, notify: isize) -> PageWorker {
+    let slot = Arc::clone(slot);
+    PageWorker::start(move |data| {
+        if let Ok(mut list) = slot.lock() {
+            list.push(data);
+        }
+        // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
+            let _ = PostMessageW(Some(hwnd), WM_APP_PAGE_READY, WPARAM(0), LPARAM(0));
+        }
+    })
+}
+
 /// Số điểm ảnh trên màn hình chính của icon cỡ `dip`.
 fn icon_px(dip: f32) -> u32 {
     (dip * taskbar_platform::display::primary_monitor().scale).round() as u32
@@ -58,24 +84,29 @@ type AppsSlot = Arc<Mutex<Option<Vec<StartApp>>>>;
 fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
     let slot = Arc::clone(slot);
     std::thread::spawn(move || {
-        let list = start_apps::scan_start_apps(all, icon_px(APP_ICON));
-        if let Ok(mut g) = slot.lock() {
-            *g = Some(list);
-        }
-        // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
-        unsafe {
-            let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
-            let _ = PostMessageW(Some(hwnd), WM_APP_START_APPS_READY, WPARAM(0), LPARAM(0));
-        }
+        start_apps::scan_start_apps(all, (icon_px(APP_ICON), icon_px(DETAIL_ICON)), |list| {
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(list);
+            }
+            // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
+            unsafe {
+                let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
+                let _ = PostMessageW(Some(hwnd), WM_APP_START_APPS_READY, WPARAM(0), LPARAM(0));
+            }
+        });
     });
 }
 
-/// Đọc Wi-Fi/Bluetooth/độ sáng ở luồng nền (đổi `radio` trước nếu có) rồi báo về luồng UI.
-fn refresh_quick(slot: &QuickSlot, notify: isize, radio: Option<(RadioKind, bool)>) {
+/// Đọc Wi-Fi/Bluetooth/độ sáng ở luồng nền (làm `task` trước nếu có) rồi báo về luồng UI.
+fn refresh_quick(slot: &QuickSlot, notify: isize, task: Option<RadioTask>) {
     let slot = Arc::clone(slot);
     std::thread::spawn(move || {
-        if let Some((kind, on)) = radio {
-            quick::set_radio(kind, on);
+        match task {
+            Some(RadioTask::Set(kind, on)) => quick::set_radio(kind, on),
+            Some(RadioTask::Airplane(on)) => {
+                quick::set_airplane(on);
+            }
+            None => {}
         }
         let snap = quick::snapshot();
         if let Ok(mut g) = slot.lock() {
@@ -100,6 +131,10 @@ fn main() {
         return;
     }
 
+    // Mở lần hai (hoặc mở tay khi đã khởi động cùng Windows) thì để thanh đang chạy tiếp tục.
+    if !autostart::claim_single_instance() {
+        return;
+    }
     if let Err(err) = start() {
         taskbar::restore_now();
         eprintln!("TaskbarUI lỗi khởi chạy: {err}");
@@ -236,17 +271,14 @@ fn start() -> windows::core::Result<()> {
         })
     };
 
-    // Khay hệ thống chỉ cần khi taskbar Windows bị ẩn; lúc hiện thì nó đã có sẵn khay.
+    // Taskbar Windows luôn bị ẩn nên khay hệ thống của nó phải hiện lại ở đây.
     let tray_slot: Rc<RefCell<Option<TrayHost>>> = Rc::new(RefCell::new(None));
     let sync_tray = {
         let state = Rc::clone(&state);
         let tray_slot = Rc::clone(&tray_slot);
         let own_hwnd = Rc::clone(&own_hwnd);
         Rc::new(move || {
-            let want = {
-                let c = &state.borrow().config;
-                c.show_tray && c.hide_windows_taskbar
-            };
+            let want = state.borrow().config.show_tray;
             if want == tray_slot.borrow().is_some() {
                 return;
             }
@@ -284,16 +316,13 @@ fn start() -> windows::core::Result<()> {
             if upd.save_config {
                 let _ = config_file::save(&state.borrow().config);
             }
-            if upd.sync_taskbar {
-                let (hide, hk_on, custom_start) = {
+            if upd.sync_shell {
+                let (hk_on, custom_start) = {
                     let c = &state.borrow().config;
-                    (c.hide_windows_taskbar, c.enable_hotkeys, c.custom_start_menu)
+                    (c.enable_hotkeys, c.custom_start_menu)
                 };
-                if let Some(h) = hider_slot.borrow().as_ref() {
-                    h.borrow_mut().set_hidden(hide);
-                }
                 if let Some(hk) = hotkeys_slot.borrow().as_ref() {
-                    hk.set_enabled(hide && hk_on);
+                    hk.set_enabled(hk_on);
                     hk.set_start_key(custom_start);
                 }
                 sync_tray();
@@ -317,6 +346,7 @@ fn start() -> windows::core::Result<()> {
     let apply_cb = Rc::clone(&apply_update);
     let initial_view = to_view(&state.borrow());
     let quick_slot = QuickSlot::default();
+    let page_slot = PageSlot::default();
     let scanned_apps = AppsSlot::default();
     let scanned_cb = Arc::clone(&scanned_apps);
     let quick_cb = Arc::clone(&quick_slot);
@@ -394,8 +424,11 @@ fn start() -> windows::core::Result<()> {
                 match target {
                     HitTarget::Start => {
                         if st_cb.borrow().config.custom_start_menu {
-                            if let Some(win) = win_cb.borrow().as_ref() {
-                                win.toggle_start();
+                            if let Some(win) = win_cb.borrow().as_ref()
+                                && win.toggle_start()
+                            {
+                                // Mở menu thì quét lại để thấy ngay ứng dụng vừa cài hay vừa gỡ.
+                                scan_start_apps(&scanned_cb, hwnd_cb.get(), st_cb.borrow().config.start_all_apps);
                             }
                         } else {
                             apps::open_start();
@@ -486,8 +519,8 @@ fn start() -> windows::core::Result<()> {
                         .apps
                         .get(i)
                         .map(|g| st_cb.borrow().app_menu(g))
-                        .unwrap_or_else(|| st_cb.borrow().bar_menu()),
-                    _ => st_cb.borrow().bar_menu(),
+                        .unwrap_or_else(|| st_cb.borrow().bar_menu(autostart::is_enabled())),
+                    _ => st_cb.borrow().bar_menu(autostart::is_enabled()),
                 };
                 if let Some(win) = win_cb.borrow().as_ref() {
                     win.show_menu(items, screen_x);
@@ -523,6 +556,9 @@ fn start() -> windows::core::Result<()> {
                             apps::close_window(h);
                         }
                     }
+                    MenuAction::ToggleAutostart => {
+                        let _ = autostart::set_enabled(!autostart::is_enabled());
+                    }
                     MenuAction::OpenConfig => config_file::open_in_editor(),
                     MenuAction::ReloadConfig => {
                         let cfg = config_file::load_or_create();
@@ -540,8 +576,7 @@ fn start() -> windows::core::Result<()> {
                 None
             }
             BarEvent::RehideTaskbar => {
-                if st_cb.borrow().config.hide_windows_taskbar
-                    && let Some(h) = hider_cb.borrow().as_ref()
+                if let Some(h) = hider_cb.borrow().as_ref()
                     && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
                     && let Some(win) = win_cb.borrow().as_ref()
                 {
@@ -571,6 +606,16 @@ fn start() -> windows::core::Result<()> {
                 start_apps::launch(&p);
             }
         }
+        StartAction::RunAsAdmin(_) => {
+            if let Some(p) = path {
+                start_apps::run_as_admin(&p);
+            }
+        }
+        StartAction::OpenLocation(_) => {
+            if let Some(p) = path {
+                start_apps::open_location(&p);
+            }
+        }
         StartAction::OpenSettings => start_apps::open_settings("ms-settings:"),
         StartAction::Lock => start_apps::lock_pc(),
         StartAction::Power(kind) => start_apps::run_power(kind),
@@ -598,6 +643,7 @@ fn start() -> windows::core::Result<()> {
     let raw_win = Rc::clone(&window_slot);
     let raw_scanned = Arc::clone(&scanned_apps);
     let raw_quick = Arc::clone(&quick_slot);
+    let raw_pages = Arc::clone(&page_slot);
     let raw_tray = Rc::clone(&tray_slot);
     bar.set_raw_handler(move |msg, wp, lp| {
         if AppBar::is_pos_changed(msg, wp) || msg == WM_APP_RESYNC {
@@ -616,8 +662,7 @@ fn start() -> windows::core::Result<()> {
             }
             true
         } else if created_msg != 0 && msg == created_msg && wp != tray::REFRESH_MARK {
-            if raw_state.borrow().config.hide_windows_taskbar
-                && let Some(h) = raw_hider.borrow().as_ref()
+            if let Some(h) = raw_hider.borrow().as_ref()
             {
                 h.borrow_mut().set_hidden(false);
                 h.borrow_mut().set_hidden(true);
@@ -625,8 +670,7 @@ fn start() -> windows::core::Result<()> {
             raw_sync(true);
             true
         } else if msg == taskbar::WM_APP_TRAY_SHOWN {
-            if raw_state.borrow().config.hide_windows_taskbar
-                && let Some(h) = raw_hider.borrow().as_ref()
+            if let Some(h) = raw_hider.borrow().as_ref()
                 && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
                 && let Some(win) = raw_win.borrow().as_ref()
             {
@@ -635,8 +679,7 @@ fn start() -> windows::core::Result<()> {
             true
         } else if msg == apps::WM_APP_APPS_CHANGED {
             // Windows 11 có thể tự hiện lại `Shell_TrayWnd` khi mở Start menu.
-            if raw_state.borrow().config.hide_windows_taskbar
-                && let Some(h) = raw_hider.borrow().as_ref()
+            if let Some(h) = raw_hider.borrow().as_ref()
                 && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
                 && let Some(win) = raw_win.borrow().as_ref()
             {
@@ -647,8 +690,9 @@ fn start() -> windows::core::Result<()> {
         } else if msg == hotkeys::WM_APP_START_KEY {
             if raw_state.borrow().config.custom_start_menu
                 && let Some(win) = raw_win.borrow().as_ref()
+                && win.toggle_start()
             {
-                win.toggle_start();
+                scan_start_apps(&raw_scanned, win.hwnd().0 as isize, raw_state.borrow().config.start_all_apps);
             }
             true
         } else if msg == WM_APP_START_APPS_READY {
@@ -665,6 +709,12 @@ fn start() -> windows::core::Result<()> {
                 && raw_state.borrow_mut().on(Action::SetQuick(snap), true).repaint
             {
                 raw_repaint();
+            }
+            true
+        } else if msg == WM_APP_PAGE_READY {
+            let ready = raw_pages.lock().map(|mut list| std::mem::take(&mut *list)).unwrap_or_default();
+            if let Some(win) = raw_win.borrow().as_ref() {
+                ready.into_iter().for_each(|data| win.set_page_data(data));
             }
             true
         } else if msg == hotkeys::WM_APP_HOTKEY {
@@ -686,6 +736,8 @@ fn start() -> windows::core::Result<()> {
         let cc_win = Rc::clone(&window_slot);
         let cc_quick = Arc::clone(&quick_slot);
         let cc_hwnd = own_hwnd.get();
+        let cc_pages = Arc::clone(&page_slot);
+        let cc_worker = std::cell::OnceCell::new();
         let cc_tray = Rc::clone(&tray_slot);
         bar.attach_control(move |action| {
             let glass_ok = taskbar_ui::glass::is_supported();
@@ -726,7 +778,18 @@ fn start() -> windows::core::Result<()> {
                     if cc_state.borrow_mut().on(Action::SetQuick(snap), glass_ok).repaint {
                         cc_repaint();
                     }
-                    refresh_quick(&cc_quick, cc_hwnd, Some((kind, on)));
+                    refresh_quick(&cc_quick, cc_hwnd, Some(RadioTask::Set(kind, on)));
+                }
+                ControlAction::SetAirplane(on) => {
+                    let airplane = if on { RadioStatus::On } else { RadioStatus::Off };
+                    let snap = QuickStatus { airplane, ..cc_state.borrow().quick };
+                    if cc_state.borrow_mut().on(Action::SetQuick(snap), glass_ok).repaint {
+                        cc_repaint();
+                    }
+                    refresh_quick(&cc_quick, cc_hwnd, Some(RadioTask::Airplane(on)));
+                }
+                ControlAction::Page(page, command) => {
+                    cc_worker.get_or_init(|| start_page_worker(&cc_pages, cc_hwnd)).send(page, command);
                 }
                 ControlAction::Tray { id, button, rect } => {
                     if let Some(tray) = cc_tray.borrow().as_ref() {
@@ -741,7 +804,7 @@ fn start() -> windows::core::Result<()> {
                 ControlAction::ToggleLiveCaptions => apps::toggle_live_captions(),
                 ControlAction::OpenSettings(page) => start_apps::open_settings(page),
                 ControlAction::OpenBarMenu => {
-                    let items = cc_state.borrow().bar_menu();
+                    let items = cc_state.borrow().bar_menu(autostart::is_enabled());
                     if let Some(win) = cc_win.borrow().as_ref() {
                         win.show_menu_for(HitTarget::Clock, items);
                     }
@@ -761,14 +824,12 @@ fn start() -> windows::core::Result<()> {
         let _ = st.on(Action::SetMetrics(metrics), glass_ok);
     }
 
-    let (hide_tb, hk_on, custom_start) = {
+    let (hk_on, custom_start) = {
         let c = &state.borrow().config;
-        (c.hide_windows_taskbar, c.enable_hotkeys, c.custom_start_menu)
+        (c.enable_hotkeys, c.custom_start_menu)
     };
-    if hide_tb {
-        hider.borrow_mut().set_hidden(true);
-    }
-    hotkeys.set_enabled(hide_tb && hk_on);
+    hider.borrow_mut().set_hidden(true);
+    hotkeys.set_enabled(hk_on);
     hotkeys.set_start_key(custom_start);
 
     refresh_quick(&quick_slot, own_hwnd.get(), None);

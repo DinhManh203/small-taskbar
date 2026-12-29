@@ -1,6 +1,8 @@
 //! Các bảng bật lên ở góc phải, theo bố cục Windows 11 nhưng gọn hơn: điều khiển nhanh
 //! (ô Wi-Fi/Bluetooth/..., độ sáng, âm lượng), lịch tháng và lưới icon ứng dụng chạy nền.
 
+mod page;
+
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::rc::Rc;
@@ -10,6 +12,7 @@ use taskbar_core::clock::LocalTime;
 use taskbar_core::color::{Color, Palette};
 use taskbar_core::data::{QuickStatus, RadioKind, RadioStatus, StatusSnapshot, TrayIcon, TrayMouse};
 use taskbar_core::layout::TRAY_ICON;
+use taskbar_core::pages::{PageCommand, PageData, QuickPage};
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -32,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER,
     KillTimer, PostMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_MOUSEWHEEL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
     WM_APP, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -86,23 +89,30 @@ pub enum Panel {
 struct Tile {
     icon: &'static str,
     label: &'static str,
-    /// Ô bật/tắt bộ thu phát; các ô còn lại mở trang cài đặt tương ứng.
-    radio: Option<RadioKind>,
-    /// Trang cài đặt sau mũi tên `>`; rỗng nếu ô không có mũi tên.
-    page: &'static str,
+    kind: TileKind,
 }
 
-const fn tile(icon: &'static str, label: &'static str, radio: Option<RadioKind>, page: &'static str) -> Tile {
-    Tile { icon, label, radio, page }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TileKind {
+    /// Nửa trái bật/tắt bộ thu phát, nửa phải mở trang con.
+    Radio(RadioKind, QuickPage),
+    Airplane,
+    /// Cả ô mở trang con.
+    Page(QuickPage),
+    Captions,
+}
+
+const fn tile(icon: &'static str, label: &'static str, kind: TileKind) -> Tile {
+    Tile { icon, label, kind }
 }
 
 const TILES: [Tile; 6] = [
-    tile(glyph::WIFI, "Wi-Fi", Some(RadioKind::Wifi), "ms-settings:network-wifi"),
-    tile(glyph::BLUETOOTH, "Bluetooth", Some(RadioKind::Bluetooth), "ms-settings:bluetooth"),
-    tile(glyph::AIRPLANE, "Chế độ máy bay", None, "ms-settings:network-airplanemode"),
-    tile(glyph::ACCESSIBILITY, "Trợ năng", None, "ms-settings:easeofaccess"),
-    tile(glyph::BATTERY, "Nguồn và pin", None, "ms-settings:powersleep"),
-    tile(glyph::CAPTIONS, "Phụ đề trực tiếp", None, ""),
+    tile(glyph::WIFI, "Wi-Fi", TileKind::Radio(RadioKind::Wifi, QuickPage::Wifi)),
+    tile(glyph::BLUETOOTH, "Bluetooth", TileKind::Radio(RadioKind::Bluetooth, QuickPage::Bluetooth)),
+    tile(glyph::AIRPLANE, "Chế độ máy bay", TileKind::Airplane),
+    tile(glyph::ACCESSIBILITY, "Trợ năng", TileKind::Page(QuickPage::Access)),
+    tile(glyph::BATTERY, "Nguồn và pin", TileKind::Page(QuickPage::Power)),
+    tile(glyph::CAPTIONS, "Phụ đề trực tiếp", TileKind::Captions),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -119,12 +129,15 @@ pub struct ControlStyle {
     pub quick: QuickStatus,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ControlAction {
     ToggleMute,
     SetVolume(f32),
     SetBrightness(u8),
     SetRadio(RadioKind, bool),
+    SetAirplane(bool),
+    /// Đọc hoặc làm một việc trên trang con đang mở.
+    Page(QuickPage, PageCommand),
     ToggleLiveCaptions,
     /// Mở một trang `ms-settings:`.
     OpenSettings(&'static str),
@@ -152,6 +165,14 @@ enum CcHit {
     BarMenu,
     Settings,
     Tray(usize),
+    /// Các nút của trang con.
+    Back,
+    PageRadio,
+    MoreSettings,
+    Row(usize),
+    RowButton(usize),
+    Level(usize),
+    Eye,
     None,
 }
 
@@ -177,6 +198,7 @@ struct CcInner {
     tray: RefCell<Vec<TrayIcon>>,
     tooltip: Option<Tooltip>,
     panel: Cell<Panel>,
+    page: page::PageView,
     dragging: Cell<Option<Slider>>,
     hovered: Cell<CcHit>,
     glow: Glow<CcHit>,
@@ -256,6 +278,7 @@ impl ControlWindow {
             tray: RefCell::default(),
             tooltip,
             panel: Cell::new(Panel::Quick),
+            page: page::PageView::default(),
             dragging: Cell::new(None),
             hovered: Cell::new(CcHit::None),
             glow: Glow::default(),
@@ -296,13 +319,12 @@ impl ControlWindow {
             return;
         }
         self.inner.style.set(Some(style));
-        let (phys_w, phys_h) = self.inner.panel_px(&style);
-        let resized = self.inner.phys_size.get() != (phys_w, phys_h);
-        if resized {
-            self.inner.keep_bottom_edge(phys_w, phys_h, &style);
-        }
-        self.inner.sync_glass(phys_w, phys_h, &style, resized);
+        self.inner.fit(&style);
         self.inner.paint();
+    }
+
+    pub fn set_page_data(&self, data: PageData) {
+        self.inner.set_page_data(data);
     }
 
     /// Mở `panel`; đang mở đúng bảng đó thì đóng, đang mở bảng kia thì chuyển sang. `anchor_x` là mép
@@ -348,6 +370,7 @@ impl ControlWindow {
         self.inner.glow.clear();
         self.inner.lap.finish(self.hwnd, false);
         self.inner.dragging.set(None);
+        self.inner.forget_page();
         self.inner.sync_glass(phys_w, phys_h, &style, true);
         self.inner.paint();
 
@@ -392,11 +415,26 @@ impl CcInner {
         }
         self.dragging.set(None);
         self.hide_tip();
+        // Trang vẫn vẽ tới khi mờ hẳn; chỉ dừng đọc lại.
+        // SAFETY: Bộ hẹn thuộc chính cửa sổ này.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), page::TIMER_PAGE);
+        }
         motion::fade_out(self.hwnd, &self.compositor, &self.root);
         // SAFETY: Tự hẹn báo đã đóng.
         unsafe {
             let _ = PostMessageW(Some(self.hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
         }
+    }
+
+    /// Chỉnh kích thước cửa sổ theo nội dung đang hiện.
+    fn fit(&self, style: &ControlStyle) {
+        let (phys_w, phys_h) = self.panel_px(style);
+        let resized = self.phys_size.get() != (phys_w, phys_h);
+        if resized {
+            self.keep_bottom_edge(phys_w, phys_h, style);
+        }
+        self.sync_glass(phys_w, phys_h, style, resized);
     }
 
     fn sync_glass(&self, phys_w: i32, phys_h: i32, style: &ControlStyle, recreate_surface: bool) {
@@ -538,7 +576,7 @@ impl CcInner {
             Panel::Tray => {
                 self.tray.borrow().len().div_ceil(TRAY_COLS).max(1) as f32 * TRAY_CELL + TRAY_PAD * 2.0
             }
-            Panel::Quick => footer_y(style) + FOOTER_H,
+            Panel::Quick => self.page.current().map_or(footer_y(style) + FOOTER_H, page::height),
             Panel::Calendar => {
                 let days = LocalTime::days_in_month(style.now.year, style.now.month) as usize;
                 let weeks = (style.now.first_weekday_mon() as usize + days).div_ceil(7);
@@ -568,7 +606,11 @@ impl CcInner {
         let scale = style.scale.max(0.1);
         let (x, y) = (x_px as f32 / scale, y_px as f32 / scale);
         match self.panel.get() {
-            Panel::Quick => {}
+            Panel::Quick => {
+                if let Some(page) = self.page.current() {
+                    return self.hit_page(page, &style, x, y);
+                }
+            }
             Panel::Calendar => return CcHit::None,
             Panel::Tray => {
                 let found = (0..self.tray.borrow().len()).find(|&i| in_rect(tray_cell(i), x, y));
@@ -578,7 +620,7 @@ impl CcInner {
         for (i, t) in TILES.iter().enumerate() {
             let r = tile_rect(i);
             if in_rect(r, x, y) {
-                let page_half = t.radio.is_some() && x >= (r.left + r.right) * 0.5;
+                let page_half = matches!(t.kind, TileKind::Radio(..)) && x >= (r.left + r.right) * 0.5;
                 return if page_half { CcHit::TilePage(i) } else { CcHit::Tile(i) };
             }
         }
@@ -607,10 +649,13 @@ impl CcInner {
         }
     }
 
+    fn to_dip(&self, px: i32) -> f32 {
+        px as f32 / self.style.get().map_or(1.0, |s| s.scale.max(0.1))
+    }
+
     fn drag_to(&self, slider: Slider, x_px: i32) {
-        let scale = self.style.get().map_or(1.0, |s| s.scale.max(0.1));
         let (left, width) = slider_track();
-        let ratio = ((x_px as f32 / scale - left) / width).clamp(0.0, 1.0);
+        let ratio = ((self.to_dip(x_px) - left) / width).clamp(0.0, 1.0);
         (self.on_action)(match slider {
             Slider::Volume => ControlAction::SetVolume(ratio),
             Slider::Brightness => ControlAction::SetBrightness((ratio * 100.0).round() as u8),
@@ -623,22 +668,39 @@ impl CcInner {
             radio_status(quick, kind)
         };
         let action = match hit {
-            CcHit::Tile(i) => match TILES[i].radio.map(|k| (k, radio_on(k))) {
-                Some((kind, RadioStatus::On)) => ControlAction::SetRadio(kind, false),
-                Some((kind, RadioStatus::Off)) => ControlAction::SetRadio(kind, true),
-                _ if TILES[i].page.is_empty() => ControlAction::ToggleLiveCaptions,
-                _ => ControlAction::OpenSettings(TILES[i].page),
+            CcHit::Tile(i) => match TILES[i].kind {
+                TileKind::Radio(kind, page) => match radio_on(kind) {
+                    RadioStatus::On => ControlAction::SetRadio(kind, false),
+                    RadioStatus::Off => ControlAction::SetRadio(kind, true),
+                    RadioStatus::Missing => return self.show_page(Some(page)),
+                },
+                TileKind::Airplane => match self.style.get().map(|s| s.quick.airplane) {
+                    Some(RadioStatus::On) => ControlAction::SetAirplane(false),
+                    Some(RadioStatus::Off) => ControlAction::SetAirplane(true),
+                    _ => ControlAction::OpenSettings("ms-settings:network-airplanemode"),
+                },
+                TileKind::Page(page) => return self.show_page(Some(page)),
+                TileKind::Captions => ControlAction::ToggleLiveCaptions,
             },
-            CcHit::TilePage(i) => ControlAction::OpenSettings(TILES[i].page),
+            CcHit::TilePage(i) => match TILES[i].kind {
+                TileKind::Radio(_, page) => return self.show_page(Some(page)),
+                _ => return,
+            },
             CcHit::Mute => ControlAction::ToggleMute,
-            CcHit::SoundPage => ControlAction::OpenSettings("ms-settings:sound"),
+            CcHit::SoundPage => return self.show_page(Some(QuickPage::Sound)),
             CcHit::BarMenu => ControlAction::OpenBarMenu,
             CcHit::Settings => ControlAction::OpenSettings("ms-settings:"),
             CcHit::Tray(i) => return self.click_tray(i, TrayMouse::Left),
             CcHit::Slider(_) | CcHit::None => return,
+            _ => {
+                if let Some(page) = self.page.current() {
+                    self.click_page(page, hit);
+                }
+                return;
+            }
         };
         // Lệnh mở thứ khác thì đóng bảng; bật/tắt tại chỗ thì giữ nguyên.
-        if !matches!(action, ControlAction::ToggleMute | ControlAction::SetRadio(..)) {
+        if !matches!(action, ControlAction::ToggleMute | ControlAction::SetRadio(..) | ControlAction::SetAirplane(_)) {
             self.hide(false);
         }
         (self.on_action)(action);
@@ -653,14 +715,17 @@ impl CcInner {
         };
         let scale = style.scale.max(0.1);
         let (width, height) = (self.panel_width(), self.panel_height(&style));
-        let hot = match (self.dragging.get(), self.hovered.get()) {
+        let dragged = self.dragging.get();
+        let hot = match (dragged, self.hovered.get()) {
+            _ if self.dragged_level().is_some() => self.dragged_level().map(CcHit::Level),
             (Some(slider), _) => Some(CcHit::Slider(slider)),
             (None, CcHit::None) => None,
             // Hai nửa của một ô sáng cùng nhau.
             (None, CcHit::TilePage(i)) => Some(CcHit::Tile(i)),
             (None, hit) => Some(hit),
         };
-        let moving = self.glow.step(hot.as_slice(), self.lap.next());
+        let dt = self.lap.next();
+        let moving = self.glow.step(hot.as_slice(), dt) | self.step_page(dt);
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let Some(b) = Brushes::new(rt, &style.palette) else {
                 return;
@@ -671,7 +736,10 @@ impl CcInner {
                 rt.FillRoundedRectangle(&rrect(0.0, 0.0, width, height, style.radius), &b.bg);
             }
             match self.panel.get() {
-                Panel::Quick => self.paint_quick(rt, &style, &b, px),
+                Panel::Quick => match self.page.current() {
+                    Some(page) => self.paint_page(rt, page, &style, &b, px),
+                    None => self.paint_quick(rt, &style, &b, px),
+                },
                 Panel::Calendar => self.paint_calendar(rt, &style, &b),
                 Panel::Tray => self.paint_tray(rt, &style, &b),
             }
@@ -701,7 +769,11 @@ impl CcInner {
         let t = &self.text;
         for (i, item) in TILES.iter().enumerate() {
             let r = tile_rect(i);
-            let on = item.radio.is_some_and(|k| radio_status(style.quick, k) == RadioStatus::On);
+            let on = match item.kind {
+                TileKind::Radio(kind, _) => radio_status(style.quick, kind) == RadioStatus::On,
+                TileKind::Airplane => style.quick.airplane == RadioStatus::On,
+                TileKind::Page(_) | TileKind::Captions => false,
+            };
             let shape = rrect(r.left, r.top, TILE_W, TILE_H, rad);
             let fg = if on { &b.dark } else { &b.text };
             // SAFETY: Mọi brush và rect hợp lệ trong phiên `BeginDraw`.
@@ -714,13 +786,13 @@ impl CcInner {
                 }
             }
             let mid = TILE_W * 0.5;
-            if item.radio.is_some() {
+            if matches!(item.kind, TileKind::Radio(..)) {
                 let split = D2D_RECT_F { left: r.left + mid, top: r.top, right: r.left + mid + px, bottom: r.bottom };
                 // SAFETY: Vạch chia hai nửa ô.
                 unsafe { rt.FillRectangle(&split, if on { &b.dark_line } else { &b.border }) };
                 t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, mid, TILE_H), fg);
                 t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (r.left + mid, r.top, mid, TILE_H), fg);
-            } else if item.page.is_empty() {
+            } else if matches!(item.kind, TileKind::Airplane | TileKind::Captions) {
                 t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, TILE_W, TILE_H), fg);
             } else {
                 t.draw(rt, item.icon, &t.icon_fmt, (r.left + mid - 26.0, r.top, 32.0, TILE_H), fg);
@@ -837,6 +909,7 @@ struct Brushes {
     muted: ID2D1Brush,
     dark: ID2D1Brush,
     dark_line: ID2D1Brush,
+    danger: ID2D1Brush,
 }
 
 impl Brushes {
@@ -857,6 +930,7 @@ impl Brushes {
             muted: solid(rt, pal.muted)?,
             dark: black(0.9)?,
             dark_line: black(0.16)?,
+            danger: solid(rt, Color::rgb(0xFF7B72))?,
         })
     }
 }
@@ -1002,13 +1076,32 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         // Đang mờ dần để đóng thì không nhận thao tác nữa.
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_CHAR
+            if !st.visible.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(true);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => {
-            st.hide(false);
+            if st.page.current().is_some() {
+                st.show_page(None);
+            } else {
+                st.hide(false);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            st.type_page(wp.0 as u32);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            st.scroll_page(-delta * 0.45);
+            st.paint();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == page::TIMER_PAGE => {
+            st.reload_page();
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1028,6 +1121,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             if let Some(slider) = st.dragging.get() {
                 st.drag_to(slider, x);
+                return LRESULT(0);
+            }
+            if let Some(i) = st.dragged_level() {
+                st.drag_level(i, st.to_dip(x));
                 return LRESULT(0);
             }
             let h = st.hit(x, y);
@@ -1051,6 +1148,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_APP_CLOSED => {
             if !st.visible.get() {
+                st.forget_page();
                 (st.on_action)(ControlAction::Closed);
             }
             LRESULT(0)
@@ -1088,18 +1186,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_LBUTTONDOWN => {
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            if let CcHit::Slider(slider) = st.hit(x, y) {
-                st.dragging.set(Some(slider));
+            let hit = st.hit(x, y);
+            if matches!(hit, CcHit::Slider(_) | CcHit::Level(_)) {
                 // SAFETY: Bắt chuột khi người dùng kéo thanh trượt.
                 unsafe {
                     let _ = SetCapture(hwnd);
                 }
-                st.drag_to(slider, x);
+            }
+            match hit {
+                CcHit::Slider(slider) => {
+                    st.dragging.set(Some(slider));
+                    st.drag_to(slider, x);
+                }
+                CcHit::Level(i) => st.drag_level(i, st.to_dip(x)),
+                _ => {}
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if st.dragging.take().is_some() {
+            if st.dragging.take().is_some() | st.end_level_drag() {
                 // SAFETY: Thả chuột sau khi kéo thanh trượt.
                 unsafe {
                     let _ = ReleaseCapture();

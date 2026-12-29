@@ -9,6 +9,7 @@ use taskbar_core::data::WindowEntry;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Threading::{
@@ -287,12 +288,20 @@ fn window_title(hwnd: HWND) -> String {
 
 pub(crate) fn process_exe_path(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
-    // SAFETY: `pid` nằm trên stack; handle tiến trình luôn được đóng.
+    // SAFETY: `pid` nằm trên stack.
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
+    }
+    exe_path(pid)
+}
+
+/// Đường dẫn file chạy của một tiến trình.
+pub(crate) fn exe_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Handle tiến trình luôn được đóng.
+    unsafe {
         let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -305,6 +314,35 @@ pub(crate) fn process_exe_path(hwnd: HWND) -> Option<String> {
         .is_ok();
         let _ = CloseHandle(proc_h);
         ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Tên dễ đọc của một file chạy (`FileDescription`), không có thì lấy tên file.
+pub(crate) fn exe_title(path: &str) -> String {
+    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    file_description(path).filter(|d| !d.is_empty()).unwrap_or(stem)
+}
+
+fn file_description(path: &str) -> Option<String> {
+    let path = HSTRING::from(path);
+    // SAFETY: Mọi con trỏ trả về trỏ vào `block`, đọc xong mới giải phóng.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 {
+            return None;
+        }
+        let mut block = vec![0u8; size as usize];
+        GetFileVersionInfoW(&path, None, size, block.as_mut_ptr().cast()).ok()?;
+        let query = |key: &str| {
+            let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+            let found = VerQueryValueW(block.as_ptr().cast(), &HSTRING::from(key), &mut at, &mut len);
+            (found.as_bool() && len > 0).then_some((at.cast::<u16>(), len as usize))
+        };
+        let (lang, _) = query(r"\VarFileInfo\Translation").filter(|&(_, len)| len >= 4)?;
+        let key = format!(r"\StringFileInfo\{:04x}{:04x}\FileDescription", *lang, *lang.add(1));
+        let (text, len) = query(&key)?;
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        Some(text.trim_matches(['\0', ' ']).to_string())
     }
 }
 
@@ -444,7 +482,11 @@ pub fn open_start() {
 
 /// Bật/tắt phụ đề trực tiếp của Windows 11 (`Win+Ctrl+L`).
 pub fn toggle_live_captions() {
-    let keys = [VK_LWIN, VK_LCONTROL, VK_L];
+    press_keys(&[VK_LWIN, VK_LCONTROL, VK_L]);
+}
+
+/// Nhấn cùng lúc một tổ hợp phím rồi nhả theo thứ tự ngược lại.
+pub(crate) fn press_keys(keys: &[VIRTUAL_KEY]) {
     let down = keys.iter().map(|&k| key_input(k, false));
     let up = keys.iter().rev().map(|&k| key_input(k, true));
     let inputs: Vec<INPUT> = down.chain(up).collect();

@@ -6,5 +6,6 @@ pub mod config;
 pub mod data;
 pub mod groups;
 pub mod layout;
+pub mod pages;
 pub mod start;
 pub mod state;

@@ -97,6 +97,8 @@ pub enum RadioKind {
 pub struct QuickStatus {
     pub wifi: RadioStatus,
     pub bluetooth: RadioStatus,
+    /// Chế độ máy bay.
+    pub airplane: RadioStatus,
     /// `None` khi màn hình không chỉnh sáng được bằng phần mềm (thường là màn hình rời).
     pub brightness: Option<u8>,
 }
@@ -127,16 +129,15 @@ pub enum MenuAction {
     /// Đóng mọi cửa sổ cùng nhóm với cửa sổ này.
     AppCloseGroup(isize),
     // Menu chuột phải vào thanh (hoặc nút `≡` trong bảng điều khiển nhanh)
+    /// Khởi động cùng Windows.
+    ToggleAutostart,
     ToggleEdge,
     ToggleClustered,
     ToggleSysChip,
     ToggleGroupWindows,
     CycleTheme,
     ToggleBorder,
-    ToggleMotion,
     ToggleSeconds,
-    ToggleHideTaskbar,
-    ToggleCustomStart,
     OpenConfig,
     ReloadConfig,
     Exit,

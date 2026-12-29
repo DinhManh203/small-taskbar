@@ -1,7 +1,5 @@
 //! Mức hay dùng của từng ứng dụng, đọc từ `UserAssist` mà Windows tự ghi (chỉ đọc, không gửi đi đâu).
 
-use std::collections::HashMap;
-
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumValueW, RegOpenKeyExW,
@@ -28,9 +26,9 @@ fn score(data: &[u8]) -> u32 {
     at(4).saturating_mul(4).saturating_add(at(8))
 }
 
-/// Điểm theo mã ứng dụng hoặc đường dẫn file chạy, viết thường.
-pub fn load() -> HashMap<String, u32> {
-    let mut out = HashMap::new();
+/// Mã ứng dụng hoặc đường dẫn file chạy, kèm điểm.
+pub fn load() -> Vec<(String, u32)> {
+    let mut out = Vec::new();
     let mut key = HKEY::default();
     // SAFETY: `key` nhận handle và được đóng ở cuối hàm.
     if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, KEY, None, KEY_READ, &mut key) } != ERROR_SUCCESS {
@@ -63,7 +61,7 @@ pub fn load() -> HashMap<String, u32> {
         let name: String = String::from_utf16_lossy(&name[..name_len as usize]).chars().map(rot13).collect();
         let points = score(&data[..data_len as usize]);
         if points > 0 {
-            out.insert(name.to_lowercase(), points);
+            out.push((name, points));
         }
     }
     // SAFETY: Đóng đúng handle vừa mở.

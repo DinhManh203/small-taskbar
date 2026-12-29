@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use taskbar_core::color::{Color, Palette};
 use taskbar_core::layout::{ACCOUNT_PIC, APP_ICON, DETAIL_ICON};
-use taskbar_core::start::{Account, FootPanel, PowerKind, Section, StartAction, StartApp, StartState};
+use taskbar_core::start::{Account, FootPanel, Kind, PowerKind, Section, StartAction, StartApp, StartState};
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -254,6 +254,20 @@ impl StartWindow {
         }
     }
 
+    pub fn set_found(&self, query: &str, items: Vec<StartApp>) {
+        let inner = &self.inner;
+        if !inner.data.borrow_mut().set_found(query, items) || !inner.visible.get() {
+            return;
+        }
+        let queued = std::mem::take(&mut inner.data.borrow_mut().enter_queued);
+        if queued {
+            inner.press_enter();
+        } else {
+            inner.clamp_scroll();
+            inner.paint();
+        }
+    }
+
     /// Đưa bảng lên nhận phím; `true` nếu đã nhận được.
     pub fn focus(&self) -> bool {
         // SAFETY: Chỉ đổi foreground sang cửa sổ của chính ta.
@@ -430,7 +444,7 @@ impl StartInner {
     fn ensure_selected_visible(&self) {
         let mut data = self.data.borrow_mut();
         let (top, height) = if data.sections.is_empty() {
-            result_row(data.selected)
+            result_rows(&data).nth(data.selected).unwrap_or((0.0, 0.0))
         } else {
             let selected = data.selected;
             let Some((section, y)) = section_tops(&data).find(|(s, _)| selected < s.start + s.len) else {
@@ -491,10 +505,7 @@ impl StartInner {
             if x >= PAD + RESULT_W {
                 return StartHit::None;
             }
-            let row = (0..data.hits.len()).find(|&i| {
-                let (top, height) = result_row(i);
-                (top..top + height).contains(&list_y)
-            });
+            let row = result_rows(&data).position(|(top, height)| (top..top + height).contains(&list_y));
             return match row {
                 Some(i) if x >= PAD + RESULT_W - MORE_W => StartHit::More(i),
                 Some(i) => StartHit::App(i),
@@ -518,15 +529,39 @@ impl StartInner {
     fn fire_action(&self, action: StartAction) {
         let path = match action {
             StartAction::Launch(idx) | StartAction::RunAsAdmin(idx) => {
-                self.data.borrow().apps.get(idx).map(|a| a.path.clone())
+                self.data.borrow().item(idx).map(|a| a.path.clone())
             }
-            StartAction::OpenLocation(idx) => self.data.borrow().apps.get(idx).and_then(|a| a.target.clone()),
-            StartAction::SearchWindows => Some(self.data.borrow().query.trim().to_string()),
+            StartAction::OpenLocation(idx) => self.data.borrow().item(idx).and_then(|a| a.target.clone()),
             _ => None,
         };
         self.hide(false);
         if action != StartAction::Close {
             (self.on_action)(action, path);
+        }
+    }
+
+    /// Đoạn gõ vừa đổi: hiện ngay ứng dụng khớp, tệp tìm xong thì thêm vào sau.
+    fn query_edited(&self) {
+        self.snap();
+        self.paint();
+        let query = self.data.borrow().query.trim().to_owned();
+        if !query.is_empty() {
+            (self.on_action)(StartAction::Find, Some(query));
+        }
+    }
+
+    fn press_enter(&self) {
+        let action = {
+            let mut data = self.data.borrow_mut();
+            // Gõ nhanh rồi Enter: chờ tệp tìm xong, đừng vội mở web. Enter lần nữa thì mở luôn.
+            if data.only_web_yet() && !data.enter_queued {
+                data.enter_queued = true;
+                return;
+            }
+            data.enter_action()
+        };
+        if let Some(action) = action {
+            self.fire_action(action);
         }
     }
 
@@ -650,12 +685,8 @@ impl StartInner {
             // SAFETY: `PushAxisAlignedClip` luôn đi cặp với `PopAxisAlignedClip` bên dưới.
             unsafe { rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
             if data.hits.is_empty() {
-                let label = if data.apps.is_empty() {
-                    "Đang tải ứng dụng...".to_string()
-                } else {
-                    format!("Không có ứng dụng “{}”. Nhấn Enter để tìm bằng Windows.", data.query.trim())
-                };
-                self.text.draw(rt, &label, &self.text.tile_fmt, (PAD, LIST_TOP, LIST_W, LIST_H), &b.muted);
+                let label = if data.apps.is_empty() { "Đang tải ứng dụng..." } else { "Gõ để tìm" };
+                self.text.draw(rt, label, &self.text.tile_fmt, (PAD, LIST_TOP, LIST_W, LIST_H), &b.muted);
             } else if data.sections.is_empty() {
                 self.paint_results(rt, &b, &data, style.radius * 0.5);
             } else {
@@ -712,7 +743,7 @@ impl StartInner {
         t.draw(rt, glyph::SEARCH, &t.icon_fmt, (PAD + 4.0, SEARCH_Y, 32.0, SEARCH_H), &b.muted);
         let area = (PAD + 40.0, SEARCH_Y, LIST_W - 52.0, SEARCH_H);
         let caret = if data.query.is_empty() {
-            t.draw(rt, "Tìm ứng dụng", &t.menu_fmt, area, &b.muted);
+            t.draw(rt, "Tìm ứng dụng, tệp, cài đặt và web", &t.menu_fmt, area, &b.muted);
             0.0
         } else {
             t.draw(rt, &data.query, &t.menu_fmt, area, &b.text);
@@ -726,6 +757,8 @@ impl StartInner {
         let size = APP_ICON;
         if let Some(pic) = &app.icon {
             draw_pic(rt, pic, x, y, size, size, 1.0);
+        } else if let Some(icon) = kind_glyph(app.kind) {
+            self.text.draw(rt, icon, &self.text.icon_dock_fmt, (x, y, size, size), &b.accent);
         } else {
             icons::draw_app_fallback(rt, x + size * 0.5, y + size * 0.5, size * 0.8, &b.muted);
         }
@@ -757,13 +790,10 @@ impl StartInner {
     fn paint_results(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32) {
         let t = &self.text;
         let offset = LIST_TOP - self.scroll.get();
-        t.draw(rt, "Phù hợp nhất", &t.heading_fmt, (PAD + 6.0, offset, RESULT_W, HEAD_H), &b.text);
-        if data.hits.len() > 1 {
-            let y = offset + HEAD_H + BEST_H + SECTION_GAP;
-            t.draw(rt, "Ứng dụng", &t.heading_fmt, (PAD + 6.0, y, RESULT_W, HEAD_H), &b.text);
+        for (group, top) in group_tops(data) {
+            t.draw(rt, group.title, &t.heading_fmt, (PAD + 6.0, offset + top, RESULT_W, HEAD_H), &b.text);
         }
-        for (i, &app) in data.hits.iter().enumerate() {
-            let (top, height) = result_row(i);
+        for (i, (top, height)) in result_rows(data).enumerate() {
             let y = offset + top;
             if y + height < LIST_TOP || y > LIST_TOP + LIST_H {
                 continue;
@@ -780,7 +810,9 @@ impl StartInner {
             } else {
                 self.paint_glow(rt, b, StartHit::App(i), &row);
             }
-            let app = &data.apps[app];
+            let Some(app) = data.item(data.hits[i]) else {
+                continue;
+            };
             self.paint_icon(rt, b, app, PAD + 12.0, y + (height - APP_ICON) * 0.5);
             let (x, w) = (PAD + 46.0, RESULT_W - 46.0 - MORE_W);
             if i == 0 {
@@ -797,7 +829,7 @@ impl StartInner {
 
     /// Khung bên phải: icon lớn, tên và các lệnh của ứng dụng đang chọn.
     fn paint_details(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32, px: f32) {
-        let Some(app) = data.selected_app().map(|i| &data.apps[i]) else {
+        let Some(app) = data.selected_app().and_then(|i| data.item(i)) else {
             return;
         };
         let t = &self.text;
@@ -810,6 +842,10 @@ impl StartInner {
         let x = PANE_X + (PANE_W - DETAIL_ICON) * 0.5;
         match app.big_icon.as_ref().or(app.icon.as_ref()) {
             Some(pic) => draw_pic(rt, pic, x, LIST_TOP + 16.0, DETAIL_ICON, DETAIL_ICON, 1.0),
+            None if kind_glyph(app.kind).is_some() => {
+                let area = (x, LIST_TOP + 16.0, DETAIL_ICON, DETAIL_ICON);
+                t.draw(rt, kind_glyph(app.kind).unwrap_or_default(), &t.icon_big_fmt, area, &b.accent);
+            }
             None => {
                 let half = DETAIL_ICON * 0.5;
                 icons::draw_app_fallback(rt, x + half, LIST_TOP + 16.0 + half, half * 1.6, &b.muted);
@@ -817,10 +853,16 @@ impl StartInner {
         }
         t.draw(rt, &app.name, &t.tile_fmt, (PANE_X + 10.0, LIST_TOP + 72.0, PANE_W - 20.0, 20.0), &b.text);
         t.draw(rt, kind_label(app), &t.small_fmt, (PANE_X, LIST_TOP + 91.0, PANE_W, 18.0), &b.muted);
+        if matches!(app.kind, Kind::Folder | Kind::File)
+            && let Some((folder, _)) = app.path.rsplit_once('\\')
+        {
+            t.draw(rt, folder, &t.tile_fmt, (PANE_X + 10.0, LIST_TOP + 105.0, PANE_W - 20.0, 16.0), &b.muted);
+        }
         for (i, action) in data.detail_actions().into_iter().enumerate() {
             let (icon, label) = match action {
                 StartAction::RunAsAdmin(_) => (glyph::SHIELD, "Chạy với quyền quản trị"),
                 StartAction::OpenLocation(_) => (glyph::FOLDER, "Mở vị trí file"),
+                _ if app.kind == Kind::Web => (glyph::OPEN, "Tìm bằng trình duyệt"),
                 _ => (glyph::OPEN, "Mở"),
             };
             let y = LIST_TOP + PANE_ACTIONS + i as f32 * ACTION_H;
@@ -894,16 +936,39 @@ impl StartInner {
 }
 
 fn kind_label(app: &StartApp) -> &'static str {
-    if app.system { "Công cụ hệ thống" } else { "Ứng dụng" }
+    if app.system { "Công cụ hệ thống" } else { app.kind.label() }
 }
 
-/// Toạ độ `y` (tính từ đầu nội dung cuộn) và chiều cao của kết quả thứ `i`; kết quả đầu cao hơn.
-fn result_row(i: usize) -> (f32, f32) {
-    if i == 0 {
-        (HEAD_H, BEST_H)
-    } else {
-        (HEAD_H * 2.0 + BEST_H + SECTION_GAP + (i - 1) as f32 * ROW_H, ROW_H)
+/// Ký hiệu cho loại kết quả không có icon riêng.
+fn kind_glyph(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Setting => Some(glyph::SETTINGS),
+        Kind::Web => Some(glyph::GLOBE),
+        Kind::Folder => Some(glyph::FOLDER),
+        Kind::App | Kind::File => None,
     }
+}
+
+/// Chiều cao dòng thứ `i`; kết quả phù hợp nhất cao hơn.
+fn row_height(i: usize) -> f32 {
+    if i == 0 { BEST_H } else { ROW_H }
+}
+
+/// Các nhóm kết quả cùng toạ độ `y` (tính từ đầu nội dung cuộn) của tiêu đề.
+fn group_tops(data: &StartState) -> impl Iterator<Item = (Section, f32)> + '_ {
+    data.groups.iter().scan(0.0, |y, &group| {
+        let top = *y;
+        *y += HEAD_H + row_height(group.start) * group.len as f32 + SECTION_GAP;
+        Some((group, top))
+    })
+}
+
+/// Toạ độ `y` và chiều cao của từng kết quả, theo thứ tự trong `hits`.
+fn result_rows(data: &StartState) -> impl Iterator<Item = (f32, f32)> + '_ {
+    group_tops(data).flat_map(|(group, top)| {
+        let height = row_height(group.start);
+        (0..group.len).map(move |i| (top + HEAD_H + i as f32 * height, height))
+    })
 }
 
 fn grid_height(section: Section) -> f32 {
@@ -921,10 +986,7 @@ fn section_tops(data: &StartState) -> impl Iterator<Item = (Section, f32)> + '_ 
 
 fn content_height(data: &StartState) -> f32 {
     if data.sections.is_empty() {
-        return data.hits.len().checked_sub(1).map_or(0.0, |last| {
-            let (top, height) = result_row(last);
-            top + height
-        });
+        return result_rows(data).last().map_or(0.0, |(top, height)| top + height);
     }
     section_tops(data).last().map_or(0.0, |(s, top)| top + HEAD_H + grid_height(s) + SECTION_GAP)
 }
@@ -1079,8 +1141,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 && !ch.is_control()
             {
                 st.data.borrow_mut().push_char(ch);
-                st.snap();
-                st.paint();
+                st.query_edited();
             }
             LRESULT(0)
         }
@@ -1096,19 +1157,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
             } else if vk == VK_BACK.0 {
                 st.data.borrow_mut().backspace();
-                st.snap();
-                st.paint();
+                st.query_edited();
             } else if vk == VK_RETURN.0 {
                 // Ctrl+Shift+Enter mở với quyền quản trị, như ô tìm kiếm của Windows.
                 // SAFETY: Đọc trạng thái phím của luồng hiện tại.
                 let admin = unsafe { GetKeyState(VK_CONTROL.0.into()) < 0 && GetKeyState(VK_SHIFT.0.into()) < 0 };
-                let action = {
-                    let data = st.data.borrow();
-                    let elevated = data.detail_actions().into_iter().find(|a| matches!(a, StartAction::RunAsAdmin(_)));
-                    if admin && data.searching() { elevated } else { data.enter_action() }
-                };
-                if let Some(action) = action {
-                    st.fire_action(action);
+                if admin && st.data.borrow().searching() {
+                    let actions = st.data.borrow().detail_actions();
+                    if let Some(elevated) = actions.into_iter().find(|a| matches!(a, StartAction::RunAsAdmin(_))) {
+                        st.fire_action(elevated);
+                    }
+                } else {
+                    st.press_enter();
                 }
             } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
                 st.data.borrow_mut().move_side(vk == VK_RIGHT.0);

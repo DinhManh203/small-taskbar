@@ -22,6 +22,7 @@ use taskbar_platform::appbar::{AppBar, Band};
 use taskbar_platform::apps::{self, AppWatcher};
 use taskbar_platform::batteryhub::BatteryHub;
 use taskbar_platform::display::MonitorRect;
+use taskbar_platform::file_search::FileSearch;
 use taskbar_platform::hotkeys::{self, Hotkeys};
 use taskbar_platform::icons::IconCache;
 use taskbar_platform::pages::PageWorker;
@@ -57,6 +58,7 @@ const WM_APP_START_APPS_READY: u32 = WM_APP + 6;
 const WM_APP_QUICK_READY: u32 = WM_APP + 7;
 const WM_APP_RESYNC: u32 = WM_APP + 8;
 const WM_APP_PAGE_READY: u32 = WM_APP + 11;
+const WM_APP_FILES_READY: u32 = WM_APP + 12;
 
 /// Windows nhả chỗ của taskbar gốc chậm hơn lúc thanh khởi động, nên xin lại vị trí sau đó để
 /// thanh không bị đẩy lên một nấc.
@@ -110,6 +112,22 @@ struct Scanned {
 }
 
 type AppsSlot = Arc<Mutex<Scanned>>;
+/// Tệp tìm được mới nhất cùng đoạn gõ của nó.
+type FilesSlot = Arc<Mutex<Option<(String, Vec<StartApp>)>>>;
+
+fn start_file_search(slot: &FilesSlot, notify: isize) -> FileSearch {
+    let slot = Arc::clone(slot);
+    FileSearch::start(move |query, items| {
+        if let Ok(mut g) = slot.lock() {
+            *g = Some((query, items));
+        }
+        // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
+        unsafe {
+            let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
+            let _ = PostMessageW(Some(hwnd), WM_APP_FILES_READY, WPARAM(0), LPARAM(0));
+        }
+    })
+}
 
 /// Đọc tài khoản và quét ứng dụng cho Start Menu ở luồng nền rồi báo về luồng UI.
 fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
@@ -441,7 +459,6 @@ fn start() -> windows::core::Result<()> {
             }
         }
     });
-    let search_shell = Rc::clone(&open_shell);
 
     // Giữ taskbar gốc ẩn, trả focus, và thay Search gốc tự bật lên bằng bảng của thanh.
     let tend_shell = {
@@ -749,8 +766,10 @@ fn start() -> windows::core::Result<()> {
 
     // Gắn Start Menu riêng (bo góc 4 px, không viền, Translucent) và quét app ở luồng nền.
     let account = Account { name: account::login_name(), pic: None };
+    let files_slot = FilesSlot::default();
+    let file_search = start_file_search(&files_slot, own_hwnd.get());
     bar.attach_start(account, move |action, path| match action {
-        StartAction::SearchWindows => search_shell(&|| shell_ui::search_windows(path.as_deref().unwrap_or_default())),
+        StartAction::Find => file_search.find(&path.unwrap_or_default(), (icon_px(APP_ICON), icon_px(DETAIL_ICON))),
         StartAction::Launch(_) => {
             if let Some(p) = path {
                 start_apps::launch(&p);
@@ -856,6 +875,12 @@ fn start() -> windows::core::Result<()> {
                 && raw_state.borrow_mut().on(Action::SetQuick(snap), true).repaint
             {
                 raw_repaint();
+            }
+            true
+        } else if msg == WM_APP_FILES_READY {
+            let ready = files_slot.lock().ok().and_then(|mut g| g.take());
+            if let (Some((query, items)), Some(win)) = (ready, raw_win.borrow().as_ref()) {
+                win.set_found(&query, items);
             }
             true
         } else if msg == WM_APP_PAGE_READY {

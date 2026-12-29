@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_D,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_D,
     VK_L, VK_LCONTROL, VK_LWIN,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
@@ -548,22 +548,6 @@ pub(crate) fn press_keys(keys: &[VIRTUAL_KEY]) {
     let up = keys.iter().rev().map(|&k| key_input(k, true));
     let inputs: Vec<INPUT> = down.chain(up).collect();
     // SAFETY: Gửi tổ hợp phím chuẩn qua `SendInput`.
-    unsafe {
-        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
-    }
-}
-
-/// Gõ một đoạn chữ vào cửa sổ đang nhận phím.
-pub(crate) fn type_text(text: &str) {
-    let key = |unit: u16, up: bool| {
-        let mut input = key_input(VIRTUAL_KEY(0), up);
-        input.Anonymous.ki.wScan = unit;
-        // SAFETY: `key_input` luôn dựng nhánh bàn phím của union.
-        unsafe { input.Anonymous.ki.dwFlags |= KEYEVENTF_UNICODE };
-        input
-    };
-    let inputs: Vec<INPUT> = text.encode_utf16().flat_map(|u| [key(u, false), key(u, true)]).collect();
-    // SAFETY: Gửi các phím Unicode vừa dựng.
     unsafe {
         let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }

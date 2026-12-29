@@ -504,6 +504,13 @@ impl BarWindow {
         }
     }
 
+    /// Tệp và thư mục vừa tìm được cho đoạn gõ `query`.
+    pub fn set_found(&self, query: &str, items: Vec<taskbar_core::start::StartApp>) {
+        if let Some(sm) = self.state.start_menu.borrow().as_ref() {
+            sm.set_found(query, items);
+        }
+    }
+
     pub fn set_page_data(&self, data: taskbar_core::pages::PageData) {
         if let Some(cc) = self.state.control_center.borrow().as_ref() {
             cc.set_page_data(data);

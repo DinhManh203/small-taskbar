@@ -4,10 +4,56 @@ use std::cmp::Reverse;
 
 use crate::data::Pic;
 
+/// Loại kết quả, xếp theo thứ tự các nhóm khi tìm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    #[default]
+    App,
+    Setting,
+    Folder,
+    File,
+    Web,
+}
+
+impl Kind {
+    const ALL: [Self; 5] = [Self::App, Self::Setting, Self::Folder, Self::File, Self::Web];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "Ứng dụng",
+            Self::Setting => "Cài đặt",
+            Self::Folder => "Thư mục",
+            Self::File => "Tệp",
+            Self::Web => "Tìm trên web",
+        }
+    }
+
+    /// Số dòng tối đa của nhóm, để mọi nhóm đều có chỗ.
+    fn limit(self) -> usize {
+        match self {
+            Self::App | Self::File => 6,
+            Self::Setting => 4,
+            Self::Folder => 3,
+            Self::Web => 1,
+        }
+    }
+
+    /// Cùng độ khớp thì ứng dụng và cài đặt đứng trước tệp.
+    fn handicap(self) -> u8 {
+        u8::from(self >= Self::Folder)
+    }
+}
+
+/// Một ứng dụng, trang cài đặt, tệp, thư mục hoặc lượt tìm trên web.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StartApp {
     pub name: String,
-    /// Tên để mở: `shell:AppsFolder\\<mã ứng dụng>`.
+    pub kind: Kind,
+    /// Từ khoá thêm để tìm, ngoài tên.
+    pub aliases: &'static str,
+    /// Không có trong danh sách ứng dụng của Windows (bản không cài đặt, lối tắt trên Desktop): chỉ hiện khi tìm.
+    pub loose: bool,
+    /// Tên để mở: `shell:AppsFolder\\<mã ứng dụng>`, đường dẫn file hoặc địa chỉ.
     pub path: String,
     /// File thật mà ứng dụng trỏ tới; app Store và trò chơi Steam không có.
     pub target: Option<String>,
@@ -61,8 +107,8 @@ pub enum StartAction {
     OpenSettings,
     AccountSettings,
     SignOut,
-    /// Chuyển đoạn đang gõ sang tìm kiếm của Windows.
-    SearchWindows,
+    /// Đoạn đang gõ vừa đổi: tìm tệp cho nó. Bảng vẫn mở.
+    Find,
     Lock,
     Power(PowerKind),
     Close,
@@ -97,6 +143,7 @@ pub fn fold_vi(s: &str) -> String {
 struct SearchKey {
     name: String,
     words: Vec<String>,
+    aliases: Vec<String>,
     /// Chữ cái đầu các từ: `Visual Studio Code` → `vsc`.
     initials: String,
     /// Tên file chạy: `regedit`, `cmd`, `taskmgr`...
@@ -126,7 +173,8 @@ impl SearchKey {
         let stem = fold_vi(file.rsplit_once('.').map_or(file, |(stem, _)| stem));
         // Trình cập nhật chung (`Update.exe`) không nói lên tên ứng dụng.
         let exe = if stem == "update" { String::new() } else { stem };
-        Self { name: fold_vi(&app.name), words, initials: fold_vi(&initials), exe }
+        let aliases = fold_vi(app.aliases).split_whitespace().map(str::to_owned).collect();
+        Self { name: fold_vi(&app.name), words, aliases, initials: fold_vi(&initials), exe }
     }
 
     /// Độ khớp với chuỗi đã bỏ dấu, nhỏ là khớp hơn; `None` là không khớp.
@@ -146,12 +194,45 @@ impl SearchKey {
         }
         // Một chữ cái thì chỉ so đầu từ, tránh kéo theo gần hết danh sách.
         token.chars().nth(1)?;
-        if self.initials.starts_with(token) || self.exe.starts_with(token) {
+        let alias = self.aliases.iter().any(|w| w.starts_with(token));
+        if alias || self.initials.starts_with(token) || self.exe.starts_with(token) {
             return Some(2);
         }
         // Giữa từ thì cần ít nhất ba chữ: `ch` không nên ra mọi `Launcher`.
-        (token.chars().nth(2).is_some() && self.name.contains(token)).then_some(3)
+        if token.chars().nth(2).is_some() && self.name.contains(token) {
+            return Some(3);
+        }
+        // Gõ nhầm một phím: `chorme` vẫn ra Chrome. Từ ngắn thì dễ khớp bừa nên không xét.
+        (token.chars().nth(3).is_some() && self.words.iter().any(|w| one_slip(token, w))).then_some(TYPO)
     }
+}
+
+const TYPO: u8 = 4;
+
+/// `typed` thành phần đầu của `word` sau đúng một lần sửa: thừa, thiếu, sai hoặc đảo hai chữ kề nhau.
+fn one_slip(typed: &str, word: &str) -> bool {
+    let (t, w): (Vec<char>, Vec<char>) = (typed.chars().collect(), word.chars().collect());
+    let at = t.iter().zip(&w).take_while(|(a, b)| a == b).count();
+    // Chữ đầu hiếm khi sai; bỏ qua để kết quả không lan man.
+    if at == 0 || at >= t.len() {
+        return false;
+    }
+    let rest = |i: usize, j: usize| w.get(j..).is_some_and(|w| w.starts_with(&t[i..]));
+    let swapped = t.len() > at + 1 && w.len() > at + 1 && t[at] == w[at + 1] && t[at + 1] == w[at];
+    rest(at + 1, at) || rest(at, at + 1) || rest(at + 1, at + 1) || (swapped && rest(at + 2, at + 2))
+}
+
+/// Phần tên đủ để mở lượt tìm trên web.
+fn web_item(query: &str) -> StartApp {
+    let mut url = String::from("https://www.google.com/search?q=");
+    for b in query.bytes() {
+        match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => url.push(char::from(b)),
+            b' ' => url.push('+'),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    StartApp { name: query.to_owned(), path: url, kind: Kind::Web, ..Default::default() }
 }
 
 /// Số ứng dụng hay dùng hiện sẵn khi mở từ nút Tìm kiếm (ba hàng).
@@ -163,8 +244,18 @@ pub struct StartState {
     pub finder: bool,
     pub apps: Vec<StartApp>,
     keys: Vec<SearchKey>,
+    /// Tệp và thư mục tìm được cho `found_for`.
+    found: Vec<StartApp>,
+    found_keys: Vec<SearchKey>,
+    found_for: String,
+    web: StartApp,
     pub query: String,
+    /// Kết quả theo thứ tự hiện ra; tra từng mục bằng `item`.
     pub hits: Vec<usize>,
+    /// Các nhóm kết quả khi đang tìm, nhóm đầu là mục phù hợp nhất.
+    pub groups: Vec<Section>,
+    /// Đã nhấn Enter khi tệp chưa tìm xong và chưa có gì để mở.
+    pub enter_queued: bool,
     /// Các mục của lưới khi chưa tìm kiếm; rỗng khi đang tìm.
     pub sections: Vec<Section>,
     pub selected: usize,
@@ -182,14 +273,53 @@ impl StartState {
         if self.apps == apps {
             return false;
         }
-        let keep = if self.selected > 0 { self.hits.get(self.selected).map(|&i| self.apps[i].path.clone()) } else { None };
+        let keep = self.chosen_path();
         self.keys = apps.iter().map(SearchKey::new).collect();
         self.apps = apps;
         self.refilter();
-        if let Some(at) = keep.and_then(|path| self.hits.iter().position(|&i| self.apps[i].path == path)) {
-            self.selected = at;
-        }
+        self.choose_path(keep);
         true
+    }
+
+    /// Nhận tệp và thư mục tìm được cho `query`; `false` nếu đã gõ tiếp nên kết quả đã cũ.
+    pub fn set_found(&mut self, query: &str, items: Vec<StartApp>) -> bool {
+        if query != self.query.trim() {
+            return false;
+        }
+        let keep = self.chosen_path();
+        self.found_keys = items.iter().map(SearchKey::new).collect();
+        self.found = items;
+        query.clone_into(&mut self.found_for);
+        self.refilter();
+        self.choose_path(keep);
+        true
+    }
+
+    /// Mục thứ `i` theo số trong `hits`: ứng dụng và cài đặt, rồi tệp, cuối cùng là web.
+    pub fn item(&self, i: usize) -> Option<&StartApp> {
+        let after = i.checked_sub(self.apps.len());
+        match after {
+            None => self.apps.get(i),
+            Some(at) if at < self.found.len() => self.found.get(at),
+            Some(at) => (at == self.found.len()).then_some(&self.web),
+        }
+    }
+
+    /// Mục đang chọn khác mục đầu thì giữ lại qua lần lọc sau.
+    fn chosen_path(&self) -> Option<String> {
+        let at = Some(self.selected).filter(|&at| at > 0)?;
+        self.hits.get(at).and_then(|&i| self.item(i)).map(|a| a.path.clone())
+    }
+
+    fn choose_path(&mut self, path: Option<String>) {
+        let at = path.and_then(|p| self.hits.iter().position(|&i| self.item(i).is_some_and(|a| a.path == p)));
+        self.selected = at.unwrap_or(if self.searching() { 0 } else { self.selected });
+    }
+
+    /// Còn chờ tệp, và ngoài web chưa có gì khớp.
+    pub fn only_web_yet(&self) -> bool {
+        let first = self.hits.first().and_then(|&i| self.item(i));
+        self.found_for != self.query.trim() && first.is_some_and(|a| a.kind == Kind::Web)
     }
 
     pub fn searching(&self) -> bool {
@@ -208,6 +338,7 @@ impl StartState {
         self.selected = 0;
         self.panel = None;
         self.action = None;
+        self.enter_queued = false;
         self.navigating = self.searching();
         self.refilter();
     }
@@ -241,6 +372,7 @@ impl StartState {
         let q = fold_vi(self.query.trim());
         self.hits.clear();
         self.sections.clear();
+        self.groups.clear();
         if q.is_empty() && self.finder {
             self.add_frequent();
         } else if q.is_empty() {
@@ -248,18 +380,7 @@ impl StartState {
             self.add_section("Ứng dụng", |a| a.listed && !a.system);
             self.add_section("Công cụ hệ thống", |a| a.listed && a.system);
         } else {
-            let mut ranked: Vec<_> = self
-                .apps
-                .iter()
-                .zip(&self.keys)
-                .enumerate()
-                .filter_map(|(i, (app, key))| {
-                    let rank = key.rank(&q)?;
-                    Some((rank, Reverse(app.usage), app.system, !key.name.starts_with(&q), i))
-                })
-                .collect();
-            ranked.sort_unstable();
-            self.hits.extend(ranked.into_iter().map(|(.., i)| i));
+            self.rank_all(&q);
         }
         self.selected = if self.hits.is_empty() {
             0
@@ -268,8 +389,53 @@ impl StartState {
         };
     }
 
+    /// Mục phù hợp nhất đứng đầu, phần còn lại chia nhóm; web luôn ở cuối.
+    fn rank_all(&mut self, q: &str) {
+        self.web = web_item(self.query.trim());
+        let fresh = self.found_for == self.query.trim();
+        let known = self.apps.iter().zip(&self.keys).map(|(a, k)| (a, k, None));
+        // Windows có thể khớp theo nội dung tệp nên tên không khớp vẫn giữ, nhưng chỉ với đúng đoạn đang gõ.
+        let files = self.found.iter().zip(&self.found_keys).map(|(a, k)| (a, k, fresh.then_some(TYPO)));
+        let mut ranked: Vec<_> = known
+            .chain(files)
+            .enumerate()
+            .filter_map(|(i, (app, key, fallback))| {
+                // Tệp chạy của ứng dụng đã có trong danh sách thì không hiện lần nữa.
+                let runs = |a: &StartApp| a.target.as_ref().is_some_and(|t| t.eq_ignore_ascii_case(&app.path));
+                if i >= self.apps.len() && self.apps.iter().any(runs) {
+                    return None;
+                }
+                let rank = key.rank(q).or(fallback)? + app.kind.handicap();
+                Some((rank, Reverse(app.usage), app.kind, app.system, !key.name.starts_with(q), i))
+            })
+            .collect();
+        ranked.sort_unstable();
+        // Đã có mục khớp thật thì bỏ các mục chỉ khớp nhờ đoán lỗi gõ.
+        if ranked.first().is_some_and(|r| r.0 < TYPO) {
+            ranked.retain(|r| r.2 >= Kind::Folder || r.0 < TYPO);
+        }
+        let mut rest = ranked.into_iter();
+        if let Some(best) = rest.next() {
+            self.hits.push(best.5);
+            self.groups.push(Section { title: "Phù hợp nhất", start: 0, len: 1 });
+        }
+        let rest: Vec<_> = rest.collect();
+        for kind in Kind::ALL {
+            let start = self.hits.len();
+            if kind == Kind::Web {
+                self.hits.push(self.apps.len() + self.found.len());
+            } else {
+                self.hits.extend(rest.iter().filter(|r| r.2 == kind).take(kind.limit()).map(|r| r.5));
+            }
+            let len = self.hits.len() - start;
+            if len > 0 {
+                self.groups.push(Section { title: kind.label(), start, len });
+            }
+        }
+    }
+
     fn add_frequent(&mut self) {
-        let mut used: Vec<_> = (0..self.apps.len()).filter(|&i| self.apps[i].usage > 0).collect();
+        let mut used: Vec<_> = (0..self.apps.len()).filter(|&i| self.apps[i].usage > 0 && !self.apps[i].loose).collect();
         used.sort_by_key(|&i| Reverse(self.apps[i].usage));
         used.truncate(FREQUENT);
         if used.is_empty() {
@@ -301,7 +467,7 @@ impl StartState {
             return Vec::new();
         };
         let mut list = vec![StartAction::Launch(i)];
-        if let Some(target) = &self.apps[i].target {
+        if let Some(target) = self.item(i).and_then(|a| a.target.as_ref()) {
             let ext = target.rsplit_once('.').map_or("", |(_, ext)| ext);
             if ["exe", "msc", "bat", "cmd"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
                 list.push(StartAction::RunAsAdmin(i));
@@ -315,7 +481,6 @@ impl StartState {
     pub fn enter_action(&self) -> Option<StartAction> {
         match self.action {
             Some(at) => self.detail_actions().get(at).copied(),
-            None if self.searching() && self.hits.is_empty() => Some(StartAction::SearchWindows),
             None => self.selected_app().map(StartAction::Launch),
         }
     }
@@ -395,7 +560,42 @@ mod tests {
     fn search(st: &mut StartState, query: &str) -> Vec<String> {
         st.reset_open(false);
         query.chars().for_each(|c| st.push_char(c));
-        st.hits.iter().map(|&i| st.apps[i].name.clone()).collect()
+        let items = st.hits.iter().filter_map(|&i| st.item(i));
+        items.filter(|a| a.kind != Kind::Web).map(|a| a.name.clone()).collect()
+    }
+
+    #[test]
+    fn search_covers_settings_files_and_web() {
+        let file = |name: &str, kind| StartApp { name: name.into(), path: format!(r"C:\Tài liệu\{name}"), kind, ..Default::default() };
+        let titles = |st: &StartState| st.groups.iter().map(|g| (g.title, g.len)).collect::<Vec<_>>();
+        let mut st = StartState::default();
+        let unikey = StartApp { loose: true, usage: 50, listed: false, ..app("UniKeyNT") };
+        st.set_apps([app("Google Chrome"), app("Notepad"), unikey].into_iter().chain(crate::settings::pages()).collect());
+
+        assert_eq!(search(&mut st, "unikey"), ["UniKeyNT"]);
+        assert_eq!(titles(&st), [("Phù hợp nhất", 1), ("Tìm trên web", 1)]);
+        assert_eq!(search(&mut st, "chorme"), ["Google Chrome"]);
+        assert_eq!(search(&mut st, "hinh nen")[0], "Hình nền");
+        assert_eq!(search(&mut st, "wallpaper"), ["Hình nền"]);
+        assert_eq!(search(&mut st, "gỡ cài đặt"), ["Ứng dụng đã cài đặt"]);
+
+        // Tệp về sau: nằm dưới ứng dụng, kết quả của đoạn gõ cũ thì bỏ.
+        assert_eq!(search(&mut st, "note"), ["Notepad"]);
+        assert!(!st.set_found("not", vec![file("Notes", Kind::Folder)]));
+        assert!(st.set_found("note", vec![file("Note họp.docx", Kind::File), file("biên bản.docx", Kind::File), file("Notes", Kind::Folder)]));
+        assert_eq!(titles(&st), [("Phù hợp nhất", 1), ("Thư mục", 1), ("Tệp", 2), ("Tìm trên web", 1)]);
+        assert_eq!(st.item(st.hits[0]).unwrap().name, "Notepad");
+        // Gõ tiếp thì chỉ giữ tệp còn khớp tên trong lúc chờ kết quả mới.
+        " hop".chars().for_each(|c| st.push_char(c));
+        assert_eq!(titles(&st), [("Phù hợp nhất", 1), ("Tìm trên web", 1)]);
+        assert_eq!(st.item(st.hits[0]).unwrap().name, "Note họp.docx");
+
+        // Không có gì khớp: chờ tệp tìm xong rồi Enter mới mở web.
+        search(&mut st, "xyz & á");
+        assert!(st.only_web_yet());
+        assert!(st.set_found("xyz & á", Vec::new()));
+        assert!(!st.only_web_yet());
+        assert_eq!(st.item(st.hits[0]).unwrap().path, "https://www.google.com/search?q=xyz+%26+%C3%A1");
     }
 
     #[test]
@@ -480,7 +680,7 @@ mod tests {
         assert_eq!(st.selected, 4);
         st.push_char('b');
         assert!(st.sections.is_empty());
-        assert_eq!(st.hits, [1]);
+        assert_eq!(st.hits, [1, 5]);
     }
 
     #[test]
@@ -492,7 +692,7 @@ mod tests {
             st.push_char(ch);
         }
         assert_eq!(st.selected_app(), Some(2));
-        assert_eq!(st.hits, vec![2, 0]);
+        assert_eq!(st.hits, vec![2, 0, 3]);
         st.selected = 1;
         st.reset_open(false);
         assert_eq!(st.selected, 0);
@@ -505,7 +705,7 @@ mod tests {
         for ch in "cai dat".chars() {
             st.push_char(ch);
         }
-        assert_eq!(st.hits, vec![0]);
+        assert_eq!(st.hits, vec![0, 3]);
         assert!(!st.clear_or_close());
         assert!(st.query.is_empty());
         assert_eq!(st.hits.len(), 3);
@@ -528,7 +728,7 @@ mod tests {
         "lich".chars().for_each(|c| st.push_char(c));
         assert_eq!(st.enter_action(), Some(StartAction::Launch(0)));
         "xyz".chars().for_each(|c| st.push_char(c));
-        assert_eq!(st.enter_action(), Some(StartAction::SearchWindows));
+        assert_eq!(st.item(st.hits[0]).unwrap().kind, Kind::Web);
 
         st.reset_open(false);
         assert_eq!(st.sections[0].title, "Đã ghim");

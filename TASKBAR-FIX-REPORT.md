@@ -23,14 +23,14 @@ TaskbarUI ẩn cửa sổ taskbar của Explorer (`Shell_TrayWnd`) để thay b�
 - **Phím Windows** và nút Start đều mở Start gọn của TaskbarUI. Ô tài khoản ở chân Start hiện tên và ảnh Windows, nhấn vào có Cài đặt tài khoản, Khoá, Đăng xuất.
 - **Chuột phải:** Start mở menu Win+X. Mạng, âm lượng, pin có Quick Settings gốc và các trang cài đặt. Đồng hồ và chuông có Trung tâm thông báo, ngày giờ, cài đặt thông báo.
 - **Focus:** khi taskbar ẩn giữ focus mà không mở menu nào, thanh trả focus cho cửa sổ dùng trước đó.
-- **Nút Tìm kiếm và phím Win+S** mở bảng của TaskbarUI, cùng kiểu với thanh: ứng dụng hay dùng, tìm ứng dụng theo tên. Enter khi không có kết quả thì chuyển sang tìm kiếm của Windows để tìm tệp, cài đặt và web.
-- **Tìm kiếm gốc** (khi chuyển từ bảng trên sang): dock mở khoảng trống đúng bằng ô gõ, nằm giữa Start và các ứng dụng như taskbar thật. Bản đầu đẩy cả dock sang phải nên nút Tìm kiếm trượt khỏi con trỏ, đã bỏ.
+- **Nút Tìm kiếm và phím Win+S** mở bảng của TaskbarUI. Bảng tự tìm ứng dụng (kể cả bản không cài đặt và lối tắt trên Desktop), cài đặt Windows, tệp và thư mục (tên và nội dung, đọc từ kho chỉ mục của Windows), và có dòng tìm trên web. Không còn chuyển sang bảng tìm kiếm gốc.
+- **Tìm kiếm gốc** (chỉ khi người dùng tự mở và đã tắt phím tắt của thanh): dock mở khoảng trống đúng bằng ô gõ, nằm giữa Start và các ứng dụng như taskbar thật.
 - **Ứng dụng quyền quản trị đang ở trước:** thanh nhận focus thay rồi mới mở bảng, bảng đóng thì trả focus lại.
 - **Chuyển mép:** Explorer vẫn chừa chỗ ở mép cũ, nên thanh đè lên cửa sổ. Khi đổi mép, thanh gỡ đăng ký AppBar rồi đăng ký lại.
 - **Góc bo bị răng cưa:** vùng cắt của Windows không khử răng cưa. Góc giờ do lớp vẽ tự bo, vùng cắt chỉ còn là hình chữ nhật quanh từng cụm.
 - **Task View, Alt+Tab** không còn bị tính là toàn màn hình.
 
-Lệnh mở bảng gốc dùng `ms-actioncenter:` và `SC_TASKLIST`. Tìm kiếm gốc và menu Win+X dùng phím tắt Win+S, Win+X. Không ghi thêm Registry, không thay hay xoá thành phần Shell.
+Lệnh mở bảng gốc dùng `ms-actioncenter:` và `SC_TASKLIST`. Menu Win+X dùng phím tắt Win+X. Không ghi thêm Registry, không thay hay xoá thành phần Shell.
 
 Công tắc mới trong menu chuột phải của thanh: "Nút Tìm kiếm, Thông báo".
 
@@ -55,7 +55,7 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Kiểm tra | Kết quả |
 |---|---|
 | Clippy toàn dự án | 0 cảnh báo |
-| Test tự động | 48 đạt; 7 test cần máy thật không nằm trong lượt chạy này |
+| Test tự động | 50 đạt; 9 test cần máy thật không nằm trong lượt chạy này |
 | Đọc BatteryHub thật | Đạt, đúng cả hai thiết bị |
 | Thanh mới, thẻ pin, bảng icon ẩn | Đạt, xem bằng ảnh chụp |
 | Đóng và mở lại thanh | Đạt |
@@ -70,7 +70,7 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Start gốc tự bật lên khi ứng dụng thường ở trước (giả lập, 2 lần) | Đạt, Start của thanh thế chỗ sau khoảng 0,4 giây |
 | Phím Windows, Win+S bấm thật trong game quyền quản trị | **Chưa thử** với bản này |
 | Phím Windows bấm thật ở ứng dụng thường | **Chưa thử** với bản này |
-| Chuyển từ bảng đó sang tìm kiếm của Windows kèm chữ đang gõ | Đạt, chữ được gõ sẵn và dock nhường chỗ cho ô gõ (xem bằng ảnh chụp) |
+| Tìm trong bảng: UniKey, báo cáo, màn hình, hợp đồng, từ không có thật; Enter mở trang Cài đặt | Đạt, chữ gõ giả lập, xem bằng ảnh chụp; bảng tìm kiếm gốc không hiện |
 | Bấm chuông, menu chuột phải của Start, âm lượng, đồng hồ | Đạt, bảng nằm trên thanh, đóng thì focus về cửa sổ cũ |
 | Trả focus sau Win+X, Win+B, Win+T | Đạt |
 | Task View (Win+Tab) không làm thanh tụt lớp | Đạt |

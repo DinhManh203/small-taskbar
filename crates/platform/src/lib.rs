@@ -8,6 +8,7 @@ pub mod batteryhub;
 pub mod clock;
 pub mod config_file;
 pub mod display;
+pub mod file_search;
 pub mod hotkeys;
 pub mod icons;
 pub mod pages;

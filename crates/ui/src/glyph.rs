@@ -11,6 +11,7 @@ pub const SLEEP: &str = "\u{E708}";
 pub const AIRPLANE: &str = "\u{E709}";
 pub const SETTINGS: &str = "\u{E713}";
 pub const SEARCH: &str = "\u{E721}";
+pub const GLOBE: &str = "\u{E774}";
 pub const NOTIFICATIONS: &str = "\u{EA8F}";
 pub const OPEN: &str = "\u{E8A7}";
 pub const SHIELD: &str = "\u{E7EF}";

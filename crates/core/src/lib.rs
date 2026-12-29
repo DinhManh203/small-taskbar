@@ -8,5 +8,6 @@ pub mod gadgets;
 pub mod groups;
 pub mod layout;
 pub mod pages;
+pub mod settings;
 pub mod start;
 pub mod state;

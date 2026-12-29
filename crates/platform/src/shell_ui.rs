@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_F24, VK_LWIN, VK_S, VK_X};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_F24, VK_LWIN, VK_X};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, PostMessageW, SC_TASKLIST, WM_SYSCOMMAND,
 };
@@ -104,27 +104,6 @@ pub fn finish_dismiss(bar: HWND) {
     unsafe {
         let _ = UnregisterHotKey(Some(bar), FOCUS_HOTKEY);
     }
-}
-
-/// Mở tìm kiếm của Windows và gõ sẵn `query`. Dùng đúng phím tắt để Explorer tự mở: `ms-search:` có lúc
-/// không mở được.
-pub fn search_windows(query: &str) {
-    mark_asked();
-    apps::press_keys(&[VK_LWIN, VK_S]);
-    if query.is_empty() {
-        return;
-    }
-    let query = query.to_owned();
-    std::thread::spawn(move || {
-        let start = Instant::now();
-        while !search_is_foreground() {
-            if start.elapsed() > SEARCH_WAIT {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        apps::type_text(&query);
-    });
 }
 
 pub fn search_is_foreground() -> bool {

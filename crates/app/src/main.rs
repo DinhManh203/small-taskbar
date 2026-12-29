@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use taskbar_core::config::{Config, Edge};
 use taskbar_core::data::{MenuAction, QuickStatus, RadioKind, RadioStatus, TrayMouse};
 use taskbar_core::layout::{ACCOUNT_PIC, APP_ICON, DETAIL_ICON, HitTarget, TRAY_ICON};
+use taskbar_core::notices::{self, Notice, NoticeCommand, NoticeList};
 use taskbar_core::pages::PageData;
 use taskbar_core::start::{Account, StartAction, StartApp};
 use taskbar_core::state::{Action, AppState, Update};
@@ -24,6 +25,7 @@ use taskbar_platform::batteryhub::BatteryHub;
 use taskbar_platform::display::MonitorRect;
 use taskbar_platform::file_search::FileSearch;
 use taskbar_platform::hotkeys::{self, Hotkeys};
+use taskbar_platform::notices::NoticeWorker;
 use taskbar_platform::icons::IconCache;
 use taskbar_platform::pages::PageWorker;
 use taskbar_platform::tray::{self, TrayHost};
@@ -59,6 +61,7 @@ const WM_APP_QUICK_READY: u32 = WM_APP + 7;
 const WM_APP_RESYNC: u32 = WM_APP + 8;
 const WM_APP_PAGE_READY: u32 = WM_APP + 11;
 const WM_APP_FILES_READY: u32 = WM_APP + 12;
+const WM_APP_NOTICES_READY: u32 = WM_APP + 14;
 
 /// Windows nhả chỗ của taskbar gốc chậm hơn lúc thanh khởi động, nên xin lại vị trí sau đó để
 /// thanh không bị đẩy lên một nấc.
@@ -83,6 +86,68 @@ type PageSlot = Arc<Mutex<Vec<PageData>>>;
 enum RadioTask {
     Set(RadioKind, bool),
     Airplane(bool),
+}
+
+/// Thông báo của Windows: luồng đọc, danh sách mới nhất và mốc đã xem.
+#[derive(Default)]
+struct NoticeHub {
+    slot: Arc<Mutex<Option<NoticeList>>>,
+    worker: std::cell::OnceCell<NoticeWorker>,
+    list: RefCell<Vec<Notice>>,
+    denied: Cell<bool>,
+    seen: Cell<i64>,
+}
+
+impl NoticeHub {
+    fn start(&self, notify: isize) {
+        let slot = Arc::clone(&self.slot);
+        self.worker.get_or_init(|| {
+            NoticeWorker::start(icon_px(16.0), move |list| {
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(list);
+                }
+                // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
+                unsafe {
+                    let hwnd = windows::Win32::Foundation::HWND(notify as *mut _);
+                    let _ = PostMessageW(Some(hwnd), WM_APP_NOTICES_READY, WPARAM(0), LPARAM(0));
+                }
+            })
+        });
+    }
+
+    /// Nhận danh sách vừa đọc xong, trả về để đưa lên bảng.
+    fn take(&self) -> Option<NoticeList> {
+        let list = self.slot.lock().ok()?.take()?;
+        self.denied.set(list.is_none());
+        self.list.replace(list.clone().unwrap_or_default());
+        Some(list)
+    }
+
+    /// Số chưa xem; bảng đang mở thì mọi thứ coi như đã xem.
+    fn unread(&self, open: bool) -> usize {
+        let list = self.list.borrow();
+        if open {
+            self.seen.set(list.iter().map(|n| n.at).max().unwrap_or(0).max(self.seen.get()));
+        }
+        notices::unread(&list, self.seen.get())
+    }
+
+    fn look(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.look();
+        }
+    }
+
+    fn run(&self, command: NoticeCommand) {
+        if let NoticeCommand::Open { app_id, .. } = &command
+            && !app_id.is_empty()
+        {
+            start_apps::launch(&format!(r"shell:AppsFolder\{app_id}"));
+        }
+        if let Some(worker) = self.worker.get() {
+            worker.send(command);
+        }
+    }
 }
 
 fn start_page_worker(slot: &PageSlot, notify: isize) -> PageWorker {
@@ -221,6 +286,7 @@ fn to_view(st: &AppState) -> BarView {
         metrics: st.metrics,
         quick: st.quick,
         gadgets: st.gadgets.clone(),
+        unread: st.unread,
         tray: st.tray_icons(true),
         tray_rest: st.tray_icons(false),
         tray_open: st.tray_open,
@@ -412,6 +478,7 @@ fn start() -> windows::core::Result<()> {
     let initial_view = to_view(&state.borrow());
     let quick_slot = QuickSlot::default();
     let page_slot = PageSlot::default();
+    let notice_hub = Rc::new(NoticeHub::default());
     let scanned_apps = AppsSlot::default();
     let scanned_cb = Arc::clone(&scanned_apps);
     let quick_cb = Arc::clone(&quick_slot);
@@ -460,6 +527,30 @@ fn start() -> windows::core::Result<()> {
             }
         }
     });
+
+    // Mở/đóng bảng thông báo. Windows không cho đọc thông báo thì chuông mở bảng gốc.
+    let toggle_notices = {
+        let window_slot = Rc::clone(&window_slot);
+        let hub = Rc::clone(&notice_hub);
+        let state = Rc::clone(&state);
+        let repaint = Rc::clone(&repaint_bar);
+        let open_shell = Rc::clone(&open_shell);
+        Rc::new(move || {
+            if hub.denied.get() {
+                return open_shell(&shell_ui::open_notifications);
+            }
+            let Some(win) = window_slot.borrow().clone() else {
+                return;
+            };
+            hub.look();
+            win.toggle_control(Panel::Notices);
+            let unread = hub.unread(win.is_panel_open(Panel::Notices));
+            if state.borrow_mut().on(Action::SetUnread(unread), true).repaint {
+                repaint();
+            }
+        })
+    };
+    let toggle_notices_cb = Rc::clone(&toggle_notices);
 
     // Giữ taskbar gốc ẩn, trả focus, và thay Search gốc tự bật lên bằng bảng của thanh.
     let tend_shell = {
@@ -602,7 +693,7 @@ fn start() -> windows::core::Result<()> {
                             scan_start_apps(&scanned_cb, hwnd_cb.get(), st_cb.borrow().config.start_all_apps);
                         }
                     }
-                    HitTarget::Notifications => open_shell(&shell_ui::open_notifications),
+                    HitTarget::Notifications => toggle_notices_cb(),
                     HitTarget::SysChip => start_apps::open_task_manager(),
                     HitTarget::Tray(_) | HitTarget::Gadget(_) => press_tray(target, TrayMouse::Left),
                     HitTarget::TrayMore => {
@@ -832,6 +923,8 @@ fn start() -> windows::core::Result<()> {
     let raw_scanned = Arc::clone(&scanned_apps);
     let raw_quick = Arc::clone(&quick_slot);
     let raw_pages = Arc::clone(&page_slot);
+    let raw_notices = Rc::clone(&notice_hub);
+    let raw_toggle_notices = Rc::clone(&toggle_notices);
     let raw_tray = Rc::clone(&tray_slot);
     bar.set_raw_handler(move |msg, wp, lp| {
         apps::bar_activated_by_panel(raw_bar, msg, wp, lp);
@@ -875,6 +968,9 @@ fn start() -> windows::core::Result<()> {
             true
         } else if raw_hotkeys.on_win_hotkey(msg, wp) {
             true
+        } else if msg == hotkeys::WM_APP_START_KEY && wp == 2 {
+            raw_toggle_notices();
+            true
         } else if msg == hotkeys::WM_APP_START_KEY {
             let finder = wp == 1;
             if (finder || raw_state.borrow().config.custom_start_menu)
@@ -915,6 +1011,15 @@ fn start() -> windows::core::Result<()> {
                 ready.into_iter().for_each(|data| win.set_page_data(data));
             }
             true
+        } else if msg == WM_APP_NOTICES_READY {
+            if let (Some(list), Some(win)) = (raw_notices.take(), raw_win.borrow().as_ref()) {
+                win.set_notices(list);
+                let unread = raw_notices.unread(win.is_panel_open(Panel::Notices));
+                if raw_state.borrow_mut().on(Action::SetUnread(unread), true).repaint {
+                    raw_repaint();
+                }
+            }
+            true
         } else if msg == hotkeys::WM_APP_HOTKEY {
             let idx = wp.saturating_sub(1);
             let hwnd = raw_state.borrow().apps.get(idx).map(|g| g.next_window());
@@ -937,6 +1042,7 @@ fn start() -> windows::core::Result<()> {
         let cc_pages = Arc::clone(&page_slot);
         let cc_worker = std::cell::OnceCell::new();
         let cc_tray = Rc::clone(&tray_slot);
+        let cc_notices = Rc::clone(&notice_hub);
         bar.attach_control(move |action| {
             let glass_ok = taskbar_ui::glass::is_supported();
             match action {
@@ -989,6 +1095,7 @@ fn start() -> windows::core::Result<()> {
                 ControlAction::Page(page, command) => {
                     cc_worker.get_or_init(|| start_page_worker(&cc_pages, cc_hwnd)).send(page, command);
                 }
+                ControlAction::Notice(command) => cc_notices.run(command),
                 ControlAction::Tray { id, button, rect } => {
                     if let Some(tray) = cc_tray.borrow().as_ref() {
                         tray.click(id, button, rect);
@@ -1033,6 +1140,7 @@ fn start() -> windows::core::Result<()> {
     hotkeys.set_start_key(custom_start);
     hotkeys.set_search_key(search_key);
 
+    notice_hub.start(own_hwnd.get());
     refresh_quick(&quick_slot, own_hwnd.get(), None);
     sync_appbar(false);
     sync_tray();

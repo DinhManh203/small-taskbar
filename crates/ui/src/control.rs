@@ -1,6 +1,7 @@
 //! Các bảng bật lên ở góc phải, theo bố cục Windows 11 nhưng gọn hơn: điều khiển nhanh
-//! (ô Wi-Fi/Bluetooth/..., độ sáng, âm lượng), lịch tháng và lưới icon ứng dụng chạy nền.
+//! (ô Wi-Fi/Bluetooth/..., độ sáng, âm lượng), thông báo, lịch tháng và lưới icon ứng dụng chạy nền.
 
+mod notices;
 mod page;
 
 use std::cell::{Cell, RefCell};
@@ -12,6 +13,7 @@ use taskbar_core::clock::LocalTime;
 use taskbar_core::color::{Color, Palette};
 use taskbar_core::data::{QuickStatus, RadioKind, RadioStatus, StatusSnapshot, TrayIcon, TrayMouse};
 use taskbar_core::layout::TRAY_ICON;
+use taskbar_core::notices::{NoticeCommand, NoticeList};
 use taskbar_core::pages::{PageCommand, PageData, QuickPage};
 use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
@@ -69,10 +71,6 @@ const SLIDER_H: f32 = 34.0;
 const FOOTER_H: f32 = 40.0;
 const FOOTER_BTN: f32 = 30.0;
 
-const CAL_HEAD_H: f32 = 72.0;
-const CAL_DAYS_H: f32 = 26.0;
-const CAL_ROW_H: f32 = 32.0;
-
 const TRAY_COLS: usize = 5;
 const TRAY_CELL: f32 = 40.0;
 const TRAY_PAD: f32 = 4.0;
@@ -81,6 +79,7 @@ const TRAY_PAD: f32 = 4.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Quick,
+    Notices,
     Calendar,
     /// Icon ứng dụng chạy nền không ghim trên thanh.
     Tray,
@@ -139,6 +138,7 @@ pub enum ControlAction {
     /// Đọc hoặc làm một việc trên trang con đang mở.
     Page(QuickPage, PageCommand),
     ToggleLiveCaptions,
+    Notice(NoticeCommand),
     /// Mở một trang `ms-settings:`.
     OpenSettings(&'static str),
     OpenBarMenu,
@@ -173,6 +173,17 @@ enum CcHit {
     RowButton(usize),
     Level(usize),
     Eye,
+    /// Bảng thông báo: `usize` là vị trí trong danh sách.
+    NoticeSettings,
+    NoticeClear,
+    /// Bỏ mọi thông báo của một ứng dụng.
+    NoticeApp(usize),
+    NoticeOpen(usize),
+    NoticeClose(usize),
+    NoticeMore(usize),
+    MonthUp,
+    MonthDown,
+    Today,
     None,
 }
 
@@ -199,6 +210,7 @@ struct CcInner {
     tooltip: Option<Tooltip>,
     panel: Cell<Panel>,
     page: page::PageView,
+    notices: notices::NoticeView,
     dragging: Cell<Option<Slider>>,
     hovered: Cell<CcHit>,
     glow: Glow<CcHit>,
@@ -279,6 +291,7 @@ impl ControlWindow {
             tooltip,
             panel: Cell::new(Panel::Quick),
             page: page::PageView::default(),
+            notices: notices::NoticeView::default(),
             dragging: Cell::new(None),
             hovered: Cell::new(CcHit::None),
             glow: Glow::default(),
@@ -323,6 +336,13 @@ impl ControlWindow {
         self.inner.paint();
     }
 
+    pub fn set_notices(&self, list: NoticeList) {
+        self.inner.set_notices(list);
+        if self.is_open(Panel::Notices) {
+            self.inner.refit();
+        }
+    }
+
     pub fn set_page_data(&self, data: PageData) {
         self.inner.set_page_data(data);
     }
@@ -355,6 +375,9 @@ impl ControlWindow {
             return;
         }
         let scale = style.scale.max(0.5);
+        self.inner.style.set(Some(style));
+        self.inner.mon.set(mon);
+        self.inner.forget_notices();
         let (phys_w, phys_h) = self.inner.panel_px(&style);
         let left = if panel == Panel::Tray { anchor_x - phys_w / 2 } else { anchor_x - phys_w };
         let x = left.clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
@@ -363,9 +386,7 @@ impl ControlWindow {
         } else {
             (anchor_y + 6).min(mon.1 + mon.3 - phys_h - 4)
         };
-        self.inner.style.set(Some(style));
         self.inner.above.set(above);
-        self.inner.mon.set(mon);
         self.inner.hovered.set(CcHit::None);
         self.inner.glow.clear();
         self.inner.lap.finish(self.hwnd, false);
@@ -515,7 +536,7 @@ impl CcInner {
 
     fn panel_width(&self) -> f32 {
         match self.panel.get() {
-            Panel::Quick | Panel::Calendar => CC_W,
+            Panel::Quick | Panel::Notices | Panel::Calendar => CC_W,
             Panel::Tray => self.tray.borrow().len().clamp(1, TRAY_COLS) as f32 * TRAY_CELL + TRAY_PAD * 2.0,
         }
     }
@@ -576,11 +597,8 @@ impl CcInner {
                 self.tray.borrow().len().div_ceil(TRAY_COLS).max(1) as f32 * TRAY_CELL + TRAY_PAD * 2.0
             }
             Panel::Quick => self.page.current().map_or(footer_y(style) + FOOTER_H, page::height),
-            Panel::Calendar => {
-                let days = LocalTime::days_in_month(style.now.year, style.now.month) as usize;
-                let weeks = (style.now.first_weekday_mon() as usize + days).div_ceil(7);
-                CAL_HEAD_H + CAL_DAYS_H + weeks as f32 * CAL_ROW_H + 14.0
-            }
+            Panel::Notices => self.notices_height(),
+            Panel::Calendar => notices::CAL_H,
         }
     }
 
@@ -609,7 +627,8 @@ impl CcInner {
                     return self.hit_page(page, &style, x, y);
                 }
             }
-            Panel::Calendar => return CcHit::None,
+            Panel::Notices => return self.hit_notices(x, y),
+            Panel::Calendar => return self.hit_calendar(x, y),
             Panel::Tray => {
                 let found = (0..self.tray.borrow().len()).find(|&i| in_rect(tray_cell(i), x, y));
                 return found.map_or(CcHit::None, CcHit::Tray);
@@ -661,6 +680,9 @@ impl CcInner {
     }
 
     fn click(&self, hit: CcHit) {
+        if self.click_notices(hit) {
+            return;
+        }
         let radio_on = |kind| {
             let quick = self.style.get().map(|s| s.quick).unwrap_or_default();
             radio_status(quick, kind)
@@ -723,7 +745,13 @@ impl CcInner {
             (None, hit) => Some(hit),
         };
         let dt = self.lap.next();
-        let moving = self.glow.step(hot.as_slice(), dt) | self.step_page(dt);
+        // Trỏ vào nút X thì cả thẻ vẫn sáng.
+        let card = match hot {
+            Some(CcHit::NoticeClose(i)) => Some(CcHit::NoticeOpen(i)),
+            _ => None,
+        };
+        let hot: Vec<CcHit> = hot.into_iter().chain(card).collect();
+        let moving = self.glow.step(&hot, dt) | self.step_page(dt) | self.step_notices(dt);
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let Some(b) = Brushes::new(rt, &style.palette) else {
                 return;
@@ -738,6 +766,7 @@ impl CcInner {
                     Some(page) => self.paint_page(rt, page, &style, &b, px),
                     None => self.paint_quick(rt, &style, &b, px),
                 },
+                Panel::Notices => self.paint_notices(rt, &style, &b),
                 Panel::Calendar => self.paint_calendar(rt, &style, &b),
                 Panel::Tray => self.paint_tray(rt, &style, &b),
             }
@@ -864,33 +893,6 @@ impl CcInner {
             }
         }
     }
-
-    fn paint_calendar(&self, rt: &ID2D1RenderTarget, style: &ControlStyle, b: &Brushes) {
-        let t = &self.text;
-        let now = style.now;
-        t.draw(rt, &now.format_time(true), &t.big_clock_fmt, (PAD, 12.0, INNER_W, 32.0), &b.text);
-        t.draw(rt, &now.format_full_date(), &t.status_fmt, (PAD, 44.0, INNER_W, 18.0), &b.muted);
-
-        let cell_w = INNER_W / 7.0;
-        for (i, name) in ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].iter().enumerate() {
-            let cell = (PAD + i as f32 * cell_w, CAL_HEAD_H, cell_w, CAL_DAYS_H);
-            t.draw(rt, name, &t.small_fmt, cell, &b.muted);
-        }
-        let first = now.first_weekday_mon() as usize;
-        for day in 1..=LocalTime::days_in_month(now.year, now.month) {
-            let slot = first + day as usize - 1;
-            let x = PAD + (slot % 7) as f32 * cell_w;
-            let y = CAL_HEAD_H + CAL_DAYS_H + (slot / 7) as f32 * CAL_ROW_H;
-            let today = day == now.day;
-            if today {
-                let point = Vector2 { x: x + cell_w * 0.5, y: y + CAL_ROW_H * 0.5 };
-                // SAFETY: Chấm tròn đánh dấu hôm nay.
-                unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 14.0, radiusY: 14.0 }, &b.accent) };
-            }
-            let fg = if today { &b.dark } else { &b.text };
-            t.draw(rt, &day.to_string(), &t.tile_fmt, (x, y, cell_w, CAL_ROW_H), fg);
-        }
-    }
 }
 
 struct Brushes {
@@ -905,6 +907,8 @@ struct Brushes {
     accent_color: D2D1_COLOR_F,
     text: ID2D1Brush,
     muted: ID2D1Brush,
+    /// Ngày của tháng khác trên lịch.
+    faint: ID2D1Brush,
     dark: ID2D1Brush,
     dark_line: ID2D1Brush,
     danger: ID2D1Brush,
@@ -926,6 +930,7 @@ impl Brushes {
             accent_color: d2d_color(pal.accent),
             text: solid(rt, pal.text)?,
             muted: solid(rt, pal.muted)?,
+            faint: solid(rt, pal.muted.alpha(0.45))?,
             dark: black(0.9)?,
             dark_line: black(0.16)?,
             danger: solid(rt, Color::rgb(0xFF7B72))?,
@@ -1080,6 +1085,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            if matches!(st.panel.get(), Panel::Notices | Panel::Calendar) {
+                st.wheel_notices(delta);
+                return LRESULT(0);
+            }
             st.scroll_page(-delta * 0.45);
             st.paint();
             LRESULT(0)

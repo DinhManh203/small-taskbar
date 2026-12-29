@@ -24,6 +24,8 @@ pub struct AppState {
     pub snaps: SnapTracker,
     /// Pin thiết bị không dây từ BatteryHub.
     pub gadgets: Vec<Gadget>,
+    /// Số thông báo chưa xem, hiện trên chuông.
+    pub unread: usize,
     tray: Vec<TrayIcon>,
     /// Bảng icon khay sau mũi tên đang mở.
     pub tray_open: bool,
@@ -46,6 +48,7 @@ pub enum Action {
     SetMetrics(SystemMetrics),
     SetQuick(QuickStatus),
     SetGadgets(Vec<Gadget>),
+    SetUnread(usize),
     SetTray(Vec<TrayIcon>),
     SetTrayOpen(bool),
     SetSearchBox(Option<(i32, i32)>),
@@ -85,6 +88,7 @@ impl AppState {
             quick: QuickStatus::default(),
             snaps: SnapTracker::default(),
             gadgets: Vec::new(),
+            unread: 0,
             tray: Vec::new(),
             tray_open: false,
             search_box: None,
@@ -181,6 +185,10 @@ impl AppState {
             Action::SetGadgets(list) => {
                 let changed = self.gadgets != list;
                 self.gadgets = list;
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetUnread(count) => {
+                let changed = std::mem::replace(&mut self.unread, count) != count;
                 Update { repaint: changed, ..Default::default() }
             }
             Action::SetTray(tray) => {
@@ -378,7 +386,7 @@ impl AppState {
     /// Menu chuột phải của đồng hồ và nút thông báo.
     pub fn clock_menu() -> Vec<MenuItem> {
         links(&[
-            ("Trung tâm thông báo", "ms-actioncenter:"),
+            ("Trung tâm thông báo của Windows", "ms-actioncenter:"),
             ("Chỉnh ngày và giờ", "ms-settings:dateandtime"),
             ("Cài đặt thông báo", "ms-settings:notifications"),
         ])

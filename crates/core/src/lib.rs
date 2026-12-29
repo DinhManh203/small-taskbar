@@ -7,6 +7,7 @@ pub mod data;
 pub mod gadgets;
 pub mod groups;
 pub mod layout;
+pub mod notices;
 pub mod pages;
 pub mod preview;
 pub mod settings;

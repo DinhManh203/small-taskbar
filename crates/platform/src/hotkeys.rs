@@ -18,7 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN,
-    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_S, VK_SHIFT,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_N, VK_RWIN, VK_S, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::apps;
 
 pub const WM_APP_HOTKEY: u32 = WM_APP + 3;
-/// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm).
+/// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm), 2 là `Win+N` (Thông báo).
 pub const WM_APP_START_KEY: u32 = WM_APP + 5;
 
 /// Phím chưa có chức năng (giống Pilune): chèn để Windows coi như đã bấm tổ hợp và không mở Start gốc.
@@ -39,8 +39,10 @@ static TARGET: AtomicIsize = AtomicIsize::new(0);
 static NUMBER_KEYS: AtomicBool = AtomicBool::new(false);
 static START_KEY: AtomicBool = AtomicBool::new(false);
 static SEARCH_KEY: AtomicBool = AtomicBool::new(false);
-/// Phím S của `Win+S` còn đang giữ: bỏ qua các lần lặp để bảng không đóng mở liên tục.
-static SEARCH_HELD: AtomicBool = AtomicBool::new(false);
+/// Phím chữ của `Win+S`, `Win+N` còn đang giữ: bỏ qua các lần lặp để bảng không đóng mở liên tục.
+static LETTER_HELD: AtomicU32 = AtomicU32::new(0);
+/// Các tổ hợp mở bảng của thanh, kèm `wparam` gửi theo `WM_APP_START_KEY`.
+const PANEL_KEYS: [(VIRTUAL_KEY, usize); 2] = [(VK_S, 1), (VK_N, 2)];
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Phím Win đang giữ và còn là bấm đơn hay không. Giữ lâu vẫn tính, như Windows.
 static WIN_TAP: Mutex<Option<(u32, bool)>> = Mutex::new(None);
@@ -280,21 +282,21 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
             }
             // `Win+Shift+S` (chụp màn hình) và các tổ hợp khác vẫn là của Windows.
             if SEARCH_KEY.load(Ordering::Acquire)
-                && kbd.vkCode == u32::from(VK_S.0)
+                && let Some((_, panel)) = PANEL_KEYS.into_iter().find(|(k, _)| u32::from(k.0) == kbd.vkCode)
                 && win_down()
                 && ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(held)
             {
-                if SEARCH_HELD.swap(true, Ordering::AcqRel) {
+                if LETTER_HELD.swap(kbd.vkCode, Ordering::AcqRel) == kbd.vkCode {
                     return LRESULT(1);
                 }
                 send_mask_tap();
-                if notify(WM_APP_START_KEY, 1) {
+                if notify(WM_APP_START_KEY, panel) {
                     return LRESULT(1);
                 }
             }
             give_back_focus();
-        } else if !injected && is_up && kbd.vkCode == u32::from(VK_S.0) {
-            SEARCH_HELD.store(false, Ordering::Release);
+        } else if !injected && is_up {
+            let _ = LETTER_HELD.compare_exchange(kbd.vkCode, 0, Ordering::AcqRel, Ordering::Relaxed);
         }
     }
     // SAFETY: Chuyển tiếp mọi phím khác nguyên vẹn cho Windows.

@@ -1,11 +1,13 @@
 //! Đo và dựng bố cục chữ bằng DirectWrite kèm font nhúng `Hanken Grotesk` (SIL OFL 1.1, Latin + Tiếng Việt)
 //! và bật chữ số rộng đều (`tnum`).
 
+use taskbar_core::notices::LINE;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_WRAP,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
     IDWriteFactory, IDWriteFactory5, IDWriteFontCollection, IDWriteInMemoryFontFileLoader,
@@ -33,6 +35,12 @@ pub struct TextEngine {
     pub heading_fmt: IDWriteTextFormat,
     pub big_clock_fmt: IDWriteTextFormat,
     pub small_fmt: IDWriteTextFormat,
+    /// Chữ nhỏ canh phải.
+    pub age_fmt: IDWriteTextFormat,
+    /// Đoạn văn tự xuống dòng, cao đúng `notices::LINE` mỗi dòng.
+    pub body_fmt: IDWriteTextFormat,
+    /// Số trong chấm tròn trên chuông.
+    pub badge_fmt: IDWriteTextFormat,
     /// Tên app dưới icon trong lưới Start: căn giữa, cắt bằng dấu "…".
     pub tile_fmt: IDWriteTextFormat,
     /// Bộ icon hệ thống của Windows, cỡ 14 và cỡ 9 (mũi tên).
@@ -182,6 +190,18 @@ impl TextEngine {
             heading_fmt: make(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true)?,
             big_clock_fmt: make(28.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false)?,
             tile_fmt: make(11.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, true)?,
+            age_fmt: make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?,
+            body_fmt: {
+                let fmt = make(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true)?;
+                // SAFETY: Đổi cách xuống dòng của định dạng vừa tạo.
+                unsafe {
+                    fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                    fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                    fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, LINE, LINE * 0.78)?;
+                }
+                fmt
+            },
+            badge_fmt: make(8.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
             small_fmt: make(11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)?,
             factory,
             tabular,
@@ -212,6 +232,20 @@ impl TextEngine {
             }
             Ok(layout)
         }
+    }
+
+    /// Số dòng của đoạn `text` khi xuống dòng trong bề rộng `w`, nhiều nhất `max`.
+    pub fn count_lines(&self, text: &str, w: f32, max: u32) -> u32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let Ok(layout) = self.layout(text, &self.body_fmt, w, 10_000.0, false) else {
+            return 1;
+        };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `layout` và `m` hợp lệ.
+        let _ = unsafe { layout.GetMetrics(&mut m) };
+        m.lineCount.clamp(1, max)
     }
 
     pub fn measure_width(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32) -> f32 {

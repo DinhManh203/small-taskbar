@@ -19,9 +19,9 @@ TaskbarUI ẩn cửa sổ taskbar của Explorer (`Shell_TrayWnd`) để thay b�
 
 ## Cách sửa
 
-- **Nút mới:** Tìm kiếm cạnh Start, chuông thông báo cạnh đồng hồ. Chuông mở bảng gốc. Nút Task View đã làm rồi bỏ theo yêu cầu; mở bằng Win+Tab.
+- **Nút mới:** Tìm kiếm cạnh Start, chuông thông báo cạnh đồng hồ. Chuông mở bảng thông báo riêng của thanh (gom theo ứng dụng, xoá từng cái, từng ứng dụng hoặc tất cả) và hiện số chưa xem; đồng hồ mở lịch, có nút đổi tháng. Windows không cho đọc thông báo thì chuông mở bảng gốc. Nút Task View đã làm rồi bỏ theo yêu cầu; mở bằng Win+Tab.
 - **Phím Windows** và nút Start đều mở Start gọn của TaskbarUI. Ô tài khoản ở chân Start hiện tên và ảnh Windows, nhấn vào có Cài đặt tài khoản, Khoá, Đăng xuất.
-- **Chuột phải:** Start mở menu Win+X. Mạng, âm lượng, pin có Quick Settings gốc và các trang cài đặt. Đồng hồ và chuông có Trung tâm thông báo, ngày giờ, cài đặt thông báo.
+- **Chuột phải:** Start mở menu Win+X. Mạng, âm lượng, pin có Quick Settings gốc và các trang cài đặt. Đồng hồ và chuông có Trung tâm thông báo của Windows, ngày giờ, cài đặt thông báo.
 - **Focus:** khi taskbar ẩn giữ focus mà không mở menu nào, thanh trả focus cho cửa sổ dùng trước đó.
 - **Nút Tìm kiếm và phím Win+S** mở bảng của TaskbarUI. Bảng tự tìm ứng dụng (kể cả bản không cài đặt và lối tắt trên Desktop), cài đặt Windows, tệp và thư mục (tên và nội dung, đọc từ kho chỉ mục của Windows), và có dòng tìm trên web. Không còn chuyển sang bảng tìm kiếm gốc.
 - **Tìm kiếm gốc** (chỉ khi người dùng tự mở và đã tắt phím tắt của thanh): dock mở khoảng trống đúng bằng ô gõ, nằm giữa Start và các ứng dụng như taskbar thật.
@@ -72,6 +72,8 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Phím Windows bấm thật ở ứng dụng thường | **Chưa thử** với bản này |
 | Tìm trong bảng: UniKey, báo cáo, màn hình, hợp đồng, từ không có thật; Enter mở trang Cài đặt | Đạt, chữ gõ giả lập, xem bằng ảnh chụp; bảng tìm kiếm gốc không hiện |
 | Bấm chuông, menu chuột phải của Start, âm lượng, đồng hồ | Đạt, bảng nằm trên thanh, đóng thì focus về cửa sổ cũ |
+| Bảng thông báo riêng: đọc, gom nhóm, cuộn, số trên chuông, xoá một cái và cả nhóm (đối chiếu lại với Windows); lịch đổi tháng | Đạt, thử bằng thông báo tự gửi và xem ảnh chụp |
+| Nút "Xoá tất cả", phím Win+N bấm thật, danh sách trống | **Chưa thử**, để không xoá thông báo thật của người dùng; phần mở bảng của Win+N đạt khi giả lập |
 | Trả focus sau Win+X, Win+B, Win+T | Đạt |
 | Task View (Win+Tab) không làm thanh tụt lớp | Đạt |
 | Bấm thẻ pin để mở BatteryHub | Đạt |
@@ -81,7 +83,7 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 ## Còn tồn tại
 
 - Khi cửa sổ quyền quản trị (Task Manager) đang ở trước, thanh nhận phím Windows qua phím nóng và giữ focus trong lúc phím được nhấn, nên Start gốc không bật lên; `Win+S` cũng vậy. Khi ứng dụng quyền quản trị chạy toàn màn hình thì thanh không giành focus, bảng gốc vẫn có thể chớp qua rồi được thay.
-- Chuông chưa hiện số thông báo chưa đọc.
+- Bảng thông báo không có nút Không làm phiền và Tập trung, vì Windows không cho ứng dụng thường bật hai chức năng này; nút bánh răng mở trang cài đặt thông báo. Bấm một thông báo thì mở ứng dụng đã gửi, không tới đúng nội dung như bảng gốc.
 - Win+B và Win+T không điều khiển được thanh mới bằng bàn phím.
 - Chưa có danh sách mở nhanh và nhấp nháy khi ứng dụng cần chú ý.
 - Ảnh của nhóm chia màn hình do thanh tự ghép từ các cửa sổ đang ghim, vì Windows không cho đọc nhóm của nó; ghim một cửa sổ khác vào cùng chỗ thì nhóm cũ được thay bằng nhóm mới.

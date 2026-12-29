@@ -110,6 +110,8 @@ pub struct BarView {
     pub quick: QuickStatus,
     /// Pin thiết bị không dây; rỗng khi tắt trong cấu hình.
     pub gadgets: Vec<Gadget>,
+    /// Số thông báo chưa xem.
+    pub unread: usize,
     /// Icon khay luôn hiện trên thanh.
     pub tray: Vec<TrayIcon>,
     /// Icon khay nằm trong bảng sau mũi tên.
@@ -541,6 +543,12 @@ impl BarWindow {
     pub fn set_found(&self, query: &str, items: Vec<taskbar_core::start::StartApp>) {
         if let Some(sm) = self.state.start_menu.borrow().as_ref() {
             sm.set_found(query, items);
+        }
+    }
+
+    pub fn set_notices(&self, list: taskbar_core::notices::NoticeList) {
+        if let Some(cc) = self.state.control_center.borrow().as_ref() {
+            cc.set_notices(list);
         }
     }
 
@@ -1498,6 +1506,15 @@ fn draw_bar(
                 hover(r, glow.of(target));
                 text.draw(rt, icon, fmt, (r.x, r.y, r.w, r.h), &txt_b);
             }
+        }
+
+        // Số thông báo chưa xem, ở góc trên bên phải của chuông.
+        if let Some(r) = layout.notifications.filter(|_| view.unread > 0) {
+            let label = if view.unread > 9 { "9+".to_string() } else { view.unread.to_string() };
+            let (w, h) = (if view.unread > 9 { 17.0 } else { 13.0 }, 13.0);
+            let (x, y) = (r.x + r.w * 0.5 + 1.0, r.y + r.h * 0.5 - 14.0);
+            rt.FillRoundedRectangle(&rrect(x, y, w, h, h * 0.5), &acc_b);
+            text.draw(rt, &label, &text.badge_fmt, (x, y, w, h), &dark_b);
         }
 
         // 3. Chip CPU / RAM live (bấm mở Task Manager).

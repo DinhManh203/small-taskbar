@@ -11,6 +11,7 @@ pub mod display;
 pub mod file_search;
 pub mod hotkeys;
 pub mod icons;
+pub mod notices;
 pub mod pages;
 pub mod quick;
 pub mod shell_ui;

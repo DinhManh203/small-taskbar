@@ -5,7 +5,7 @@ use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_FRIENDLY_NAME,
     GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -24,6 +24,7 @@ pub fn snapshot() -> StatusSnapshot {
     }
 }
 
+/// Mạng đang ra ngoài: chỉ tính card có cổng mặc định, vì card ảo (Hyper-V, WSL, VMware) luôn báo đang nối.
 pub fn read_network() -> NetKind {
     let mut size = 16_384u32;
     let mut buf = vec![0u8; size as usize];
@@ -31,7 +32,8 @@ pub fn read_network() -> NetKind {
         let flags = GAA_FLAG_SKIP_ANYCAST
             | GAA_FLAG_SKIP_MULTICAST
             | GAA_FLAG_SKIP_DNS_SERVER
-            | GAA_FLAG_SKIP_FRIENDLY_NAME;
+            | GAA_FLAG_SKIP_FRIENDLY_NAME
+            | GAA_FLAG_INCLUDE_GATEWAYS;
         // SAFETY: `buf` có kích thước đúng `size` byte suốt lời gọi.
         let rc = unsafe {
             GetAdaptersAddresses(
@@ -49,26 +51,28 @@ pub fn read_network() -> NetKind {
         if rc != 0 {
             return NetKind::Offline;
         }
-        let mut has_wifi = false;
+        let mut best: Option<(u32, NetKind)> = None;
         let mut ptr = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !ptr.is_null() {
             // SAFETY: Danh sách liên kết hợp lệ nằm trong `buf` do Windows điền.
             let ad = unsafe { &*ptr };
-            if ad.OperStatus == IfOperStatusUp && !ad.FirstUnicastAddress.is_null() {
-                if ad.IfType == IF_TYPE_ETHERNET_CSMACD {
-                    return NetKind::Ethernet;
-                }
-                if ad.IfType == IF_TYPE_IEEE80211 {
-                    has_wifi = true;
-                }
+            let kind = match ad.IfType {
+                IF_TYPE_ETHERNET_CSMACD => Some(NetKind::Ethernet),
+                IF_TYPE_IEEE80211 => Some(NetKind::Wifi),
+                _ => None,
+            };
+            let metric = ad.Ipv4Metric.min(ad.Ipv6Metric);
+            if let Some(kind) = kind
+                && ad.OperStatus == IfOperStatusUp
+                && !ad.FirstUnicastAddress.is_null()
+                && !ad.FirstGatewayAddress.is_null()
+                && best.is_none_or(|(m, _)| metric < m)
+            {
+                best = Some((metric, kind));
             }
             ptr = ad.Next;
         }
-        return if has_wifi {
-            NetKind::Wifi
-        } else {
-            NetKind::Offline
-        };
+        return best.map_or(NetKind::Offline, |(_, kind)| kind);
     }
     NetKind::Offline
 }
@@ -85,7 +89,8 @@ pub fn read_battery() -> Option<BatteryStatus> {
     }
     Some(BatteryStatus {
         percent: st.BatteryLifePercent,
-        charging: st.ACLineStatus == 1,
+        charging: st.ACLineStatus == 1 && st.BatteryFlag & 8 != 0,
+        plugged: st.ACLineStatus == 1,
     })
 }
 

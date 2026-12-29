@@ -33,7 +33,7 @@ use taskbar_platform::taskbar::{self, TaskbarHider};
 use taskbar_platform::{account, autostart, clock, config_file, quick, shell_ui, start_apps, status, sysinfo, wallpaper};
 use taskbar_ui::{BarEvent, BarView, BarWindow, ControlAction, Panel, Placement};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SPI_SETDESKWALLPAPER, WM_APP, WM_SETTINGCHANGE};
 
 /// Start và Search gốc dùng chung một cửa sổ và đổi hình ngay sau khi hiện. Search có ô gõ ở chỗ dock,
 /// Start thì không; hình phải đứng yên đủ lâu mới chắc là bảng nào.
@@ -62,6 +62,10 @@ const WM_APP_RESYNC: u32 = WM_APP + 8;
 const WM_APP_PAGE_READY: u32 = WM_APP + 11;
 const WM_APP_FILES_READY: u32 = WM_APP + 12;
 const WM_APP_NOTICES_READY: u32 = WM_APP + 14;
+/// Việc cần làm sau khi xử lý xong một thông điệp gửi đồng bộ: lúc đó chưa được gọi COM hay mượn lại trạng thái.
+const WM_APP_LATER: u32 = WM_APP + 15;
+const LATER_EXPLORER: usize = 0;
+const LATER_WALLPAPER: usize = 1;
 
 /// Windows nhả chỗ của taskbar gốc chậm hơn lúc thanh khởi động, nên xin lại vị trí sau đó để
 /// thanh không bị đẩy lên một nấc.
@@ -100,6 +104,7 @@ struct NoticeHub {
 
 impl NoticeHub {
     fn start(&self, notify: isize) {
+        self.seen.set(config_file::load_notices_seen());
         let slot = Arc::clone(&self.slot);
         self.worker.get_or_init(|| {
             NoticeWorker::start(icon_px(16.0), move |list| {
@@ -127,7 +132,10 @@ impl NoticeHub {
     fn unread(&self, open: bool) -> usize {
         let list = self.list.borrow();
         if open {
-            self.seen.set(list.iter().map(|n| n.at).max().unwrap_or(0).max(self.seen.get()));
+            let newest = list.iter().map(|n| n.at).max().unwrap_or(0).max(self.seen.get());
+            if self.seen.replace(newest) != newest {
+                config_file::save_notices_seen(newest);
+            }
         }
         notices::unread(&list, self.seen.get())
     }
@@ -174,7 +182,16 @@ fn icon_px(dip: f32) -> u32 {
 struct Scanned {
     apps: Option<Vec<StartApp>>,
     account: Option<Account>,
+    last: Option<LastScan>,
 }
+
+/// Lần quét gần nhất: tham số của nó, lúc bắt đầu (xong rồi thì là lúc xong), và đã xong chưa.
+type LastScan = ((bool, u32, u32), Instant, bool);
+
+/// Mở Start lại trong khoảng này thì dùng luôn danh sách cũ: một lần quét tốn khoảng nửa giây.
+const RESCAN_AFTER: Duration = Duration::from_secs(15);
+/// Quá lâu mà chưa xong thì coi như lần quét đó đã hỏng.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
 
 type AppsSlot = Arc<Mutex<Scanned>>;
 /// Tệp tìm được mới nhất cùng đoạn gõ của nó.
@@ -196,14 +213,27 @@ fn start_file_search(slot: &FilesSlot, notify: isize) -> FileSearch {
 
 /// Đọc tài khoản và quét ứng dụng cho Start Menu ở luồng nền rồi báo về luồng UI.
 fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
+    let sizes = (icon_px(APP_ICON), icon_px(DETAIL_ICON));
+    let key = (all, sizes.0, sizes.1);
+    if let Ok(mut g) = slot.lock() {
+        let fresh = |(k, at, done): LastScan| k == key && at.elapsed() < if done { RESCAN_AFTER } else { SCAN_LIMIT };
+        if g.last.is_some_and(fresh) {
+            return;
+        }
+        g.last = Some((key, Instant::now(), false));
+    }
     let slot = Arc::clone(slot);
     std::thread::spawn(move || {
         let account = account::load(icon_px(ACCOUNT_PIC));
         if let Ok(mut g) = slot.lock() {
             g.account = Some(account);
         }
-        start_apps::scan_start_apps(all, (icon_px(APP_ICON), icon_px(DETAIL_ICON)), |list| {
+        start_apps::scan_start_apps(all, sizes, |list| {
             if let Ok(mut g) = slot.lock() {
+                // Cấu hình vừa đổi nên đã có lần quét khác thay thế.
+                if g.last.is_some_and(|(k, ..)| k != key) {
+                    return;
+                }
                 g.apps = Some(list);
             }
             // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
@@ -212,6 +242,12 @@ fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
                 let _ = PostMessageW(Some(hwnd), WM_APP_START_APPS_READY, WPARAM(0), LPARAM(0));
             }
         });
+        if let Ok(mut g) = slot.lock()
+            && let Some((k, at, done)) = g.last.as_mut()
+            && *k == key
+        {
+            (*at, *done) = (Instant::now(), true);
+        }
     });
 }
 
@@ -245,7 +281,7 @@ fn main() {
         std::process::exit(taskbar::run_guard(pid));
     }
     if args.iter().any(|a| a == "--restore") {
-        taskbar::restore_now();
+        taskbar::restore_command(taskbar_ui::bar::CLASS_NAME);
         return;
     }
 
@@ -299,7 +335,7 @@ fn start() -> windows::core::Result<()> {
     taskbar_platform::display::enable_dpi_aware();
     let monitor = taskbar_platform::display::primary_monitor();
     let now = clock::now();
-    let config = config_file::load_or_create();
+    let config = config_file::load_or_create().unwrap_or_default();
     let glass_ok = taskbar_ui::glass::is_supported();
     let first_delay = now.ms_until_next_tick(config.show_seconds);
 
@@ -380,7 +416,7 @@ fn start() -> windows::core::Result<()> {
             icons.borrow_mut().set_size(icon_px(APP_ICON));
             let list = apps::enumerate(&mut icons.borrow_mut(), &own);
             let mon = taskbar_platform::display::primary_monitor();
-            let fs = apps::is_foreground_fullscreen(mon, &own);
+            let fs = apps::is_fullscreen(mon, &own);
             // Ô Search gốc nằm ở mép dưới, chỉ đè lên dock khi thanh cũng ở mép dưới.
             let at_bottom = state.borrow().config.edge == Edge::Bottom;
             // Search tự bật lên thì sắp bị thay bằng bảng của thanh, dock không cần nhường chỗ.
@@ -390,6 +426,10 @@ fn start() -> windows::core::Result<()> {
             let mut need_repaint = false;
             {
                 let mut st = state.borrow_mut();
+                // Cửa sổ ở desktop ảo khác vắng mặt trong danh sách nhưng chưa đóng.
+                let away = st.snaps.tracked().filter(|&h| list.iter().all(|w| w.hwnd != h));
+                let away = away.filter(|&h| apps::is_on_other_desktop(h)).collect();
+                st.snaps.set_away(away);
                 need_repaint |= st.on(Action::SetApps(list), glass_ok).repaint;
                 need_repaint |= st.on(Action::SetFullscreen(fs), glass_ok).repaint;
                 need_repaint |= st.on(Action::SetSearchBox(search_box), glass_ok).repaint;
@@ -463,8 +503,24 @@ fn start() -> windows::core::Result<()> {
             if upd.repaint || upd.relayout || upd.sync_glass {
                 repaint_bar();
             }
+            // Vừa bật hay tắt giây thì đồng hồ phải đổi ngay, không chờ nhịp cũ (có thể gần một phút).
+            if let Some(win) = window_slot.borrow().as_ref() {
+                win.schedule_tick(16);
+            }
         })
     };
+
+    let refresh_tint = {
+        let state = Rc::clone(&state);
+        let repaint_bar = Rc::clone(&repaint_bar);
+        Rc::new(move || {
+            let tint = wallpaper::primary_wallpaper_tint();
+            if state.borrow_mut().on(Action::SetWallpaperTint(tint), taskbar_ui::glass::is_supported()).repaint {
+                repaint_bar();
+            }
+        })
+    };
+    let tint_cb = Rc::clone(&refresh_tint);
 
     let st_cb = Rc::clone(&state);
     let sys_cb = Rc::clone(&sys_mon);
@@ -837,14 +893,21 @@ fn start() -> windows::core::Result<()> {
                     MenuAction::OpenUri(uri) => open_shell(&|| start_apps::open_settings(uri)),
                     MenuAction::OpenConfig => config_file::open_in_editor(),
                     MenuAction::ReloadConfig => {
-                        let cfg = config_file::load_or_create();
-                        scan_start_apps(&scanned_cb, hwnd_cb.get(), cfg.start_all_apps);
-                        let upd = st_cb.borrow_mut().on(Action::ApplyConfig(cfg), glass_ok);
-                        let tint = wallpaper::primary_wallpaper_tint();
-                        let _ = st_cb.borrow_mut().on(Action::SetWallpaperTint(tint), glass_ok);
-                        apply_cb(upd);
+                        if let Some(cfg) = config_file::load_or_create() {
+                            scan_start_apps(&scanned_cb, hwnd_cb.get(), cfg.start_all_apps);
+                            let upd = st_cb.borrow_mut().on(Action::ApplyConfig(cfg), glass_ok);
+                            apply_cb(upd);
+                        }
+                        tint_cb();
                     }
                     other => {
+                        // File vừa được sửa mà chưa tải lại: nhận các sửa đổi đó trước, nếu không lần lưu
+                        // sau lệnh này sẽ ghi đè lên chúng.
+                        let edited = config_file::load().filter(|c| *c != st_cb.borrow().config);
+                        if let Some(cfg) = edited {
+                            let upd = st_cb.borrow_mut().on(Action::ApplyConfig(cfg), glass_ok);
+                            apply_cb(upd);
+                        }
                         let upd = st_cb.borrow_mut().on(Action::MenuCommand(other), glass_ok);
                         apply_cb(upd);
                     }
@@ -856,11 +919,12 @@ fn start() -> windows::core::Result<()> {
                 None
             }
             BarEvent::Closing => {
-                if let Some(ab) = ab_cb.borrow().as_ref() {
-                    ab.borrow_mut().release();
+                // Tắt máy có thể chen vào giữa một lời gọi khác đang mượn các đối tượng này.
+                if let Some(mut ab) = ab_cb.borrow().as_ref().and_then(|ab| ab.try_borrow_mut().ok()) {
+                    ab.release();
                 }
-                if let Some(h) = hider_cb.borrow().as_ref() {
-                    h.borrow_mut().restore();
+                if let Some(mut h) = hider_cb.borrow().as_ref().and_then(|h| h.try_borrow_mut().ok()) {
+                    h.restore();
                 }
                 None
             }
@@ -926,6 +990,12 @@ fn start() -> windows::core::Result<()> {
     let raw_notices = Rc::clone(&notice_hub);
     let raw_toggle_notices = Rc::clone(&toggle_notices);
     let raw_tray = Rc::clone(&tray_slot);
+    let do_later = move |what: usize| {
+        // SAFETY: Gửi cho cửa sổ của chính ta, không chặn.
+        unsafe {
+            let _ = PostMessageW(Some(raw_bar), WM_APP_LATER, WPARAM(what), LPARAM(0));
+        }
+    };
     bar.set_raw_handler(move |msg, wp, lp| {
         apps::bar_activated_by_panel(raw_bar, msg, wp, lp);
         if AppBar::is_pos_changed(msg, wp) || msg == WM_APP_RESYNC {
@@ -945,10 +1015,17 @@ fn start() -> windows::core::Result<()> {
             }
             true
         } else if created_msg != 0 && msg == created_msg && wp != tray::REFRESH_MARK {
-            if let Some(h) = raw_hider.borrow().as_ref()
-            {
-                h.borrow_mut().set_hidden(false);
-                h.borrow_mut().set_hidden(true);
+            do_later(LATER_EXPLORER);
+            true
+        } else if msg == WM_SETTINGCHANGE && wp == SPI_SETDESKWALLPAPER.0 as usize {
+            do_later(LATER_WALLPAPER);
+            false
+        } else if msg == WM_APP_LATER && wp == LATER_WALLPAPER {
+            refresh_tint();
+            true
+        } else if msg == WM_APP_LATER {
+            if let Some(h) = raw_hider.borrow().as_ref() {
+                h.borrow_mut().explorer_restarted();
             }
             raw_sync(true);
             true
@@ -981,12 +1058,12 @@ fn start() -> windows::core::Result<()> {
             }
             true
         } else if msg == WM_APP_START_APPS_READY {
-            let ready = raw_scanned.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+            let (account, apps) = raw_scanned.lock().map(|mut g| (g.account.take(), g.apps.take())).unwrap_or_default();
             if let Some(win) = raw_win.borrow().as_ref() {
-                if let Some(account) = ready.account {
+                if let Some(account) = account {
                     win.set_account(account);
                 }
-                if let Some(list) = ready.apps {
+                if let Some(list) = apps {
                     win.set_start_apps(list);
                 }
             }

@@ -15,6 +15,7 @@ use taskbar_core::settings;
 use taskbar_core::start::{Kind, PowerKind, StartApp, fold_vi};
 use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
+use windows::Win32::System::Power::SetSuspendState;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_PublicDesktop,
@@ -39,10 +40,13 @@ fn known_dir(id: &windows::core::GUID) -> Option<PathBuf> {
 }
 
 fn is_noise(name: &str) -> bool {
-    let low = name.to_ascii_lowercase();
-    ["uninstall", "unins0", "readme", "release notes", "license", "documentation", "manual", "website", "homepage"]
-        .iter()
-        .any(|pat| low.contains(pat))
+    const WORDS: [&str; 7] = ["uninstall", "readme", "license", "documentation", "manual", "website", "homepage"];
+    let low = name.to_lowercase();
+    // So cả từ: "Revo Uninstaller" là một ứng dụng thật.
+    low.contains("release notes")
+        || low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.starts_with("unins0") || WORDS.contains(&w.strip_suffix('s').unwrap_or(w)))
 }
 
 /// Tên các ứng dụng đang ghim trên taskbar Windows, viết thường.
@@ -309,11 +313,26 @@ pub fn launch(path: &str) {
     let target = HSTRING::from(path);
     // Chương trình không cài đặt thường đọc file cạnh nó nên chạy ngay trong thư mục của nó.
     let dir = Path::new(path).parent().filter(|d| d.is_absolute()).map(|d| HSTRING::from(d.as_os_str()));
-    // SAFETY: Mở shortcut/ứng dụng/tệp người dùng chọn trong Start Menu; các chuỗi sống suốt lời gọi.
-    unsafe {
-        let dir = dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr()));
-        let _ = ShellExecuteW(None, w!("open"), &target, None, dir, SW_SHOWNORMAL);
-    }
+    // Hộp thoại hỏi quyền hay ổ mạng chậm có thể giữ lời gọi rất lâu, không được làm đứng thanh.
+    std::thread::spawn(move || {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(target.as_ptr()),
+            lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: COM khởi tạo/kết thúc theo cặp trên luồng này; các chuỗi sống suốt lời gọi.
+        unsafe {
+            let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            let _ = ShellExecuteExW(&mut info);
+            if com {
+                CoUninitialize();
+            }
+        }
+    });
 }
 
 /// Chạy việc của Shell ở luồng riêng: hộp thoại hỏi quyền có thể chờ lâu, không được làm đứng thanh.
@@ -384,9 +403,13 @@ pub fn lock_pc() {
 pub fn run_power(kind: PowerKind) {
     match kind {
         PowerKind::Sleep => {
-            let _ = Command::new("rundll32.exe")
-                .args(["powrprof.dll,SetSuspendState", "0,1,0"])
-                .spawn();
+            // Lời gọi chỉ trả về khi máy thức dậy. Gọi qua `rundll32` thì tham số bị hiểu sai thành ngủ đông.
+            std::thread::spawn(|| {
+                // SAFETY: Ngủ thường, không ép buộc, vẫn cho hẹn giờ đánh thức.
+                unsafe {
+                    let _ = SetSuspendState(0, 0, 0);
+                }
+            });
         }
         PowerKind::Restart => {
             let _ = Command::new("shutdown").args(["/r", "/t", "0"]).spawn();
@@ -418,6 +441,16 @@ mod tests {
         }
         for id in ["Chrome", "Microsoft.VisualStudioCode", "Claude_pzs8sxrjxfjjc!Claude", "com.vng.zalo"] {
             assert!(!is_default_app(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn hides_uninstallers_but_not_apps_named_after_them() {
+        for name in ["Uninstall Zoom", "Uninstall", "User Manuals", "License", "7-Zip Documentation", "unins000"] {
+            assert!(is_noise(name), "{name}");
+        }
+        for name in ["Revo Uninstaller", "Geek Uninstaller", "Manually", "Zalo"] {
+            assert!(!is_noise(name), "{name}");
         }
     }
 

@@ -186,17 +186,17 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
 pub struct GlassBrush {
     backdrop: CompositionBackdropBrush,
     pub brush: CompositionBrush,
+    /// Độ mờ được yêu cầu, chưa giới hạn, để bên gọi so xem có phải tạo lại không.
     pub sigma: f32,
 }
 
 impl GlassBrush {
     pub fn create(comp: &Compositor, blur_amount: f32) -> windows::core::Result<Self> {
-        let sigma = blur_amount.clamp(1.0, 48.0);
         let src_param = CompositionEffectSourceParameter::Create(h!("source"))?;
         let source: IGraphicsEffectSource = src_param.cast()?;
         let effect: IGraphicsEffect = GaussianBlurEffect {
             name: Mutex::new(HSTRING::from("TaskbarUiGlassBlur")),
-            blur_amount: sigma,
+            blur_amount: blur_amount.clamp(1.0, 48.0),
             source: AgileReference::new(&source)?,
         }
         .into();
@@ -208,7 +208,7 @@ impl GlassBrush {
         Ok(Self {
             backdrop,
             brush,
-            sigma,
+            sigma: blur_amount,
         })
     }
 

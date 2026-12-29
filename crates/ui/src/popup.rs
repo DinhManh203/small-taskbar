@@ -12,20 +12,20 @@ use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
     CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
@@ -235,6 +235,9 @@ struct MenuState {
     show_border: Cell<bool>,
     scale: Cell<f32>,
     width: Cell<f32>,
+    /// Chiều cao nhìn thấy; menu dài hơn màn hình thì cuộn.
+    height: Cell<f32>,
+    scroll: Cell<f32>,
     tracking: Cell<bool>,
     on_pick: Rc<dyn Fn(MenuAction)>,
 }
@@ -286,6 +289,8 @@ impl PopupMenu {
             show_border: Cell::new(false),
             scale: Cell::new(1.0),
             width: Cell::new(MENU_MIN_W),
+            height: Cell::new(0.0),
+            scroll: Cell::new(0.0),
             tracking: Cell::new(false),
             on_pick: Rc::new(on_pick),
         });
@@ -327,7 +332,11 @@ impl PopupMenu {
         let menu_w = (label_w.ceil() + LABEL_INSET).clamp(MENU_MIN_W, MENU_MAX_W);
         self.state.width.set(menu_w);
         let phys_w = (menu_w * scale).round().max(1.0) as i32;
+        let room = if above { anchor_y - mon.1 - 4 } else { mon.1 + mon.3 - 4 - anchor_y };
         let phys_h = (logical_h * scale).round().max(1.0) as i32;
+        let phys_h = phys_h.min(room.max((ITEM_H * 3.0 * scale) as i32));
+        self.state.height.set(logical_h.min(phys_h as f32 / scale));
+        self.state.scroll.set(0.0);
 
         let x = anchor_x.clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
         let y_px = if above {
@@ -401,6 +410,10 @@ impl Drop for PopupMenu {
 impl MenuState {
     fn hit(&self, y_px: i32) -> Option<usize> {
         let y = y_px as f32 / self.scale.get().max(0.1);
+        if !(0.0..self.height.get()).contains(&y) {
+            return None;
+        }
+        let y = y + self.scroll.get();
         self.rects
             .borrow()
             .iter()
@@ -413,8 +426,16 @@ impl MenuState {
         }
     }
 
+    fn scroll_by(&self, by: f32) {
+        let full = self.rects.borrow().last().map_or(0.0, |&(t, h)| t + h + PAD);
+        // Bỏ phần lẻ do làm tròn điểm ảnh để menu vừa màn hình không nhúc nhích.
+        let max = full - self.height.get();
+        self.scroll.set((self.scroll.get() + by).clamp(0.0, if max < 1.0 { 0.0 } else { max }));
+    }
+
     fn paint(&self) {
-        let logical_h = self.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
+        let logical_h = self.height.get();
+        let scroll = self.scroll.get();
         let Some(surface) = self.visuals.surface.borrow().clone() else {
             return;
         };
@@ -455,7 +476,10 @@ impl MenuState {
                 if show_border && let Some(bb) = solid(rt, pal.border) {
                     rt.DrawRoundedRectangle(&outer, &bb, b, None);
                 }
+                let inner = D2D_RECT_F { left: 0.0, top: b, right: menu_w, bottom: logical_h - b };
+                rt.PushAxisAlignedClip(&inner, D2D1_ANTIALIAS_MODE_ALIASED);
                 for (i, (item, &(top, h))) in items.iter().zip(rects.iter()).enumerate() {
+                    let top = top - scroll;
                     if item.separator_before {
                         let sy = top - SEP_H * 0.5;
                         rt.FillRectangle(
@@ -500,6 +524,7 @@ impl MenuState {
                         );
                     }
                 }
+                rt.PopAxisAlignedClip();
             }
         });
         self.lap.finish(self.visuals.hwnd, moving);
@@ -539,9 +564,26 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         // Đang mờ dần để đóng thì không nhận thao tác nữa.
-        WM_LBUTTONUP | WM_MOUSEMOVE if !st.shown.get() => LRESULT(0),
+        WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL if !st.shown.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(hwnd);
+            LRESULT(0)
+        }
+        // Alt+F4 chỉ đóng bảng: cửa sổ được dùng lại cho lần mở sau.
+        WM_CLOSE => {
+            st.hide(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32;
+            st.scroll_by(-delta * 0.45);
+            let mut at = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+            // SAFETY: `at` nằm trên stack; toạ độ bánh xe là của màn hình.
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut at);
+            }
+            st.hovered.set(st.hit(at.y));
+            st.paint();
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == 0x1B => {

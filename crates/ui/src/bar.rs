@@ -47,10 +47,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    GetWindowLongPtrW, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
     MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND,
     WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -68,7 +68,7 @@ use crate::spring;
 use crate::start::{StartStyle, StartWindow};
 use crate::text::TextEngine;
 
-const CLASS_NAME: PCWSTR = w!("TaskbarUiFloatingBar");
+pub const CLASS_NAME: PCWSTR = w!("TaskbarUiFloatingBar");
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_CLOCK: usize = 1;
 const TIMER_STATUS: usize = 2;
@@ -310,6 +310,8 @@ struct BarState {
     menu_owner: Cell<Option<HitTarget>>,
     on_event: RefCell<EventHandler>,
     on_raw: RefCell<Option<RawHandler>>,
+    /// Phần bánh xe chưa đủ một nấc.
+    wheel: Cell<i32>,
 }
 
 impl BarWindow {
@@ -426,6 +428,7 @@ impl BarWindow {
             menu_owner: Cell::new(None),
             on_event: RefCell::new(Box::new(on_event)),
             on_raw: RefCell::new(None),
+            wheel: Cell::new(0),
         });
 
         let weak = Rc::downgrade(&state);
@@ -790,6 +793,7 @@ impl BarState {
             blur_sigma: v.config.glass_blur * scale,
             scale,
             now: v.now,
+            show_seconds: v.config.show_seconds,
             status: v.status,
             quick: v.quick,
         }
@@ -1033,11 +1037,8 @@ impl BarState {
             return;
         }
         self.topmost_applied.set(want_topmost);
-        let z = if want_topmost {
-            HWND_TOPMOST
-        } else {
-            HWND_NOTOPMOST
-        };
+        // `HWND_NOTOPMOST` vẫn đặt thanh trên mọi cửa sổ thường, kể cả cửa sổ đang phủ kín màn hình.
+        let z = if want_topmost { HWND_TOPMOST } else { HWND_BOTTOM };
         // SAFETY: Hạ khỏi topmost khi app toàn màn hình chạy để không che game/video.
         unsafe {
             let _ = SetWindowPos(
@@ -1126,7 +1127,7 @@ impl BarState {
 
         if (move_window && rect_changed) || size_changed {
             let z = if view.fullscreen {
-                HWND_NOTOPMOST
+                HWND_BOTTOM
             } else {
                 HWND_TOPMOST
             };
@@ -1310,11 +1311,13 @@ impl BarState {
             (0..layout.apps.len()).min_by(|&a, &b| gap(&layout.apps[a]).total_cmp(&gap(&layout.apps[b])))
         };
         let current = self.view.borrow().apps.iter().position(|g| g.contains(d.hwnd));
-        match nearest {
-            Some(to) if current.is_some_and(|c| c != to) => self.dispatch(BarEvent::Reorder { hwnd: d.hwnd, to }),
-            // Chuột báo về dày hơn màn hình quét: chỉ vẽ một lần cho mỗi khung hình.
-            _ => motion::request_frame(self.hwnd.get()),
+        if let Some(to) = nearest
+            && current.is_some_and(|c| c != to)
+        {
+            self.dispatch(BarEvent::Reorder { hwnd: d.hwnd, to });
         }
+        // Chuột báo về dày hơn màn hình quét: chỉ vẽ một lần cho mỗi khung hình.
+        motion::request_frame(self.hwnd.get());
         true
     }
 
@@ -1714,7 +1717,12 @@ fn tip_text(view: &BarView, target: HitTarget) -> Option<String> {
         }
         HitTarget::Battery => {
             let bat = view.status.battery?;
-            format!("Pin {}%{}", bat.percent, if bat.charging { " · Đang sạc" } else { "" })
+            let note = match bat {
+                b if b.charging => " · Đang sạc",
+                b if b.plugged => " · Đang cắm điện",
+                _ => "",
+            };
+            format!("Pin {}%{note}", bat.percent)
         }
         HitTarget::Clock => view.now.format_full_date(),
         HitTarget::ShowDesktop => "Hiện desktop".into(),
@@ -1917,11 +1925,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let steps = delta / 120;
+            // Bàn di chuột gửi nhiều bước nhỏ nên cộng dồn cho đủ một nấc.
+            let sum = state.wheel.get() + ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let steps = sum / 120;
+            state.wheel.set(sum % 120);
             if steps != 0 {
                 state.dispatch(BarEvent::WheelAudio(steps));
             }
+            LRESULT(0)
+        }
+        // Tắt máy, đăng xuất: Windows sẽ dừng tiến trình ngay sau đây mà không đóng cửa sổ.
+        WM_ENDSESSION if wparam.0 != 0 => {
+            state.dispatch(BarEvent::Closing);
             LRESULT(0)
         }
         WM_CLOSE => {

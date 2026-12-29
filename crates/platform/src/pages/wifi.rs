@@ -9,9 +9,9 @@ use windows::Win32::NetworkManagement::WiFi::{
     DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_OWE, DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA_PSK,
     DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGORITHM, WLAN_AVAILABLE_NETWORK_CONNECTED,
     WLAN_AVAILABLE_NETWORK_HAS_PROFILE, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS,
-    WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
+    WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanConnect, WlanDeleteProfile, WlanDisconnect, WlanEnumInterfaces,
     WlanFreeMemory, WlanGetAvailableNetworkList, WlanOpenHandle, WlanScan, WlanSetProfile,
-    dot11_BSS_type_infrastructure, wlan_connection_mode_profile,
+    dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_interface_state_connected,
 };
 use windows::core::{GUID, HSTRING, PCWSTR};
 
@@ -39,6 +39,8 @@ impl Drop for Client {
 #[derive(Clone)]
 struct Network {
     name: String,
+    /// Tên gốc trên sóng, có thể không phải UTF-8.
+    ssid: Vec<u8>,
     profile: Option<String>,
     auth: DOT11_AUTH_ALGORITHM,
     secure: bool,
@@ -60,9 +62,13 @@ impl Client {
             if WlanEnumInterfaces(handle, None, &mut list) != 0 || list.is_null() {
                 return None;
             }
-            let found = (*list).dwNumberOfItems > 0;
-            if found {
-                client.card = (*list).InterfaceInfo[0].InterfaceGuid;
+            // Mảng dài `dwNumberOfItems` nằm liền sau phần đầu. Nhiều card thì lấy card đang nối.
+            let first = (&raw const (*list).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>();
+            let cards = std::slice::from_raw_parts(first, (*list).dwNumberOfItems as usize);
+            let card = cards.iter().find(|c| c.isState == wlan_interface_state_connected).or(cards.first());
+            let found = card.is_some();
+            if let Some(card) = card {
+                client.card = card.InterfaceGuid;
             }
             WlanFreeMemory(list.cast());
             found.then_some(client)
@@ -86,7 +92,8 @@ impl Client {
         let mut out: Vec<Network> = Vec::new();
         for e in entries {
             let len = (e.dot11Ssid.uSSIDLength as usize).min(e.dot11Ssid.ucSSID.len());
-            let name = String::from_utf8_lossy(&e.dot11Ssid.ucSSID[..len]).into_owned();
+            let ssid = e.dot11Ssid.ucSSID[..len].to_vec();
+            let name = String::from_utf8_lossy(&ssid).into_owned();
             if name.trim_matches('\0').is_empty() {
                 continue;
             }
@@ -99,6 +106,7 @@ impl Client {
                 connected: e.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
                 signal: e.wlanSignalQuality,
                 name,
+                ssid,
             };
             match out.iter_mut().find(|n| n.name == item.name) {
                 Some(old) => {
@@ -228,8 +236,8 @@ fn escape(text: &str) -> String {
     out
 }
 
-fn profile_xml(name: &str, (auth, cipher): (&str, &str), password: Option<&str>) -> String {
-    let hex: String = name.bytes().map(|b| format!("{b:02X}")).collect();
+fn profile_xml(name: &str, ssid: &[u8], (auth, cipher): (&str, &str), password: Option<&str>) -> String {
+    let hex: String = ssid.iter().map(|b| format!("{b:02X}")).collect();
     let name = escape(name);
     let key = password.map_or(String::new(), |p| {
         let p = escape(p);
@@ -251,7 +259,7 @@ pub(super) fn connect(name: &str, password: Option<&str>) -> Outcome {
     if fresh {
         let kind = security(network.auth).ok_or("Mạng này cần kết nối trong Cài đặt")?;
         let password = password.filter(|_| network.secure && network.auth != DOT11_AUTH_ALGO_OWE);
-        if !client.save_profile(&profile_xml(name, kind, password)) {
+        if !client.save_profile(&profile_xml(name, &network.ssid, kind, password)) {
             return Err("Mật khẩu không đúng định dạng");
         }
     }
@@ -286,17 +294,18 @@ mod tests {
 
     #[test]
     fn profile_escapes_name_and_password() {
-        let xml = profile_xml("Nhà & <Quán>", ("WPA2PSK", "AES"), Some("a<b&\"c'"));
+        let xml = profile_xml("Nhà & <Quán>", "Nhà & <Quán>".as_bytes(), ("WPA2PSK", "AES"), Some("a<b&\"c'"));
         assert!(xml.contains("<name>Nhà &amp; &lt;Quán&gt;</name>"));
         assert!(xml.contains("<keyMaterial>a&lt;b&amp;&quot;c&apos;</keyMaterial>"));
         assert!(xml.contains("<hex>4E68C3A0"));
-        assert!(!profile_xml("Cafe", ("open", "none"), None).contains("sharedKey"));
+        assert!(!profile_xml("Cafe", b"Caf\xE9", ("open", "none"), None).contains("sharedKey"));
     }
 
     #[test]
     fn known_networks_need_no_password() {
         let net = |auth, secure, saved: bool| Network {
             name: "A".into(),
+            ssid: b"A".to_vec(),
             profile: saved.then(|| "A".into()),
             auth,
             secure,

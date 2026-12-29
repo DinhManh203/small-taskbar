@@ -83,7 +83,9 @@ pub enum NetKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BatteryStatus {
     pub percent: u8,
+    /// Đang nạp; cắm điện mà pin đầy hoặc bị giới hạn mức sạc thì không nạp.
     pub charging: bool,
+    pub plugged: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

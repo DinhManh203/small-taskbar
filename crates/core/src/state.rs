@@ -154,7 +154,14 @@ impl AppState {
             }
             Action::MoveApp { hwnd, to } => {
                 let from = self.apps.iter().position(|g| g.contains(hwnd));
-                let moved = from.is_some_and(|f| f != to) && to < self.apps.len();
+                let app = |i: usize| self.apps.get(i).map(|g| &g.main().app_id);
+                // Ứng dụng có nhiều nút chỉ nhường chỗ khi nút kéo đã qua hết các nút đó, nếu không hai bên
+                // đổi chỗ qua lại theo từng nhịp chuột.
+                let passed = |f: usize| {
+                    let beyond = if to > f { to + 1 } else { to.wrapping_sub(1) };
+                    app(f) == app(to) || app(beyond) != app(to)
+                };
+                let moved = to < self.apps.len() && from.is_some_and(|f| f != to && passed(f));
                 if let (Some(from), true) = (from, moved) {
                     self.arranger.move_group(&self.apps[from], &self.apps[to]);
                     self.regroup();
@@ -504,6 +511,33 @@ mod tests {
 
         assert!(st.on(Action::MenuCommand(MenuAction::ToggleGroupWindows), true).save_config);
         assert_eq!(st.apps.len(), 3);
+    }
+
+    #[test]
+    fn dragging_across_an_app_with_many_buttons_settles() {
+        let win = |hwnd, app: &str| WindowEntry {
+            hwnd,
+            title: String::new(),
+            app_id: app.into(),
+            icon: None,
+            active: false,
+            minimized: false,
+            snap: None,
+        };
+        let mut st = AppState::new(Config { group_windows: false, ..Config::default() }, sample(10, 0), true);
+        let _ = st.on(Action::SetApps(vec![win(4, "b"), win(3, "a"), win(2, "a"), win(1, "a")]), true);
+        let order = |st: &AppState| st.apps.iter().map(|g| g.main().hwnd).collect::<Vec<_>>();
+        assert_eq!(order(&st), [1, 2, 3, 4]);
+        // Giữa chừng thì đứng yên, qua hết các nút của ứng dụng kia mới đổi chỗ.
+        assert!(!st.on(Action::MoveApp { hwnd: 4, to: 1 }, true).repaint);
+        assert!(st.on(Action::MoveApp { hwnd: 4, to: 0 }, true).repaint);
+        assert_eq!(order(&st), [4, 1, 2, 3]);
+        assert!(!st.on(Action::MoveApp { hwnd: 4, to: 1 }, true).repaint);
+        assert!(st.on(Action::MoveApp { hwnd: 4, to: 3 }, true).repaint);
+        assert_eq!(order(&st), [1, 2, 3, 4]);
+        // Trong cùng một ứng dụng thì đổi chỗ từng nút.
+        assert!(st.on(Action::MoveApp { hwnd: 1, to: 1 }, true).repaint);
+        assert_eq!(order(&st), [2, 1, 3, 4]);
     }
 
     #[test]

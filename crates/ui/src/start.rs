@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, 
     SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -1134,6 +1134,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CHAR | WM_KEYDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(true);
+            LRESULT(0)
+        }
+        // Alt+F4 chỉ đóng bảng: cửa sổ được dùng lại cho lần mở sau.
+        WM_CLOSE => {
+            st.hide(false);
             LRESULT(0)
         }
         WM_CHAR => {

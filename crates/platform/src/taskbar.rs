@@ -25,11 +25,11 @@ use windows::Win32::UI::Shell::{
     SHAppBarMessage, SHGetKnownFolderPath,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect, SetForegroundWindow,
-    GetWindowThreadProcessId, IsWindowVisible, OBJID_WINDOW, PostMessageW, SPI_SETWORKAREA,
-    SW_HIDE, SW_SHOWNA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect, SetForegroundWindow,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, OBJID_WINDOW, PostMessageW, SPI_SETWORKAREA,
+    SW_HIDE, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos, ShowWindow, ShowWindowAsync, SystemParametersInfoW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -53,7 +53,14 @@ thread_local! {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SavedState {
     autohide: bool,
-    work_areas: Vec<RECT>,
+    areas: Vec<ScreenArea>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScreenArea {
+    work: RECT,
+    /// Khung của màn hình lúc lưu; màn hình đã đổi thì vùng làm việc cũ không còn đúng.
+    screen: RECT,
 }
 
 fn state_path() -> Option<PathBuf> {
@@ -71,8 +78,9 @@ fn save_state(path: &Path, st: &SavedState) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut text = format!("autohide={}\n", u8::from(st.autohide));
-    for r in &st.work_areas {
-        text.push_str(&format!("area={},{},{},{}\n", r.left, r.top, r.right, r.bottom));
+    for a in &st.areas {
+        let side = |r: RECT| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom);
+        text.push_str(&format!("area={},{}\n", side(a.work), side(a.screen)));
     }
     let tmp = path.with_extension("state.tmp");
     fs::write(&tmp, text)?;
@@ -89,13 +97,12 @@ fn load_state(path: &Path) -> SavedState {
             st.autohide = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("area=") {
             let nums: Vec<i32> = v.split(',').filter_map(|p| p.trim().parse().ok()).collect();
-            if nums.len() == 4 && nums[0] < nums[2] && nums[1] < nums[3] {
-                st.work_areas.push(RECT {
-                    left: nums[0],
-                    top: nums[1],
-                    right: nums[2],
-                    bottom: nums[3],
-                });
+            if let [left, top, right, bottom, x, y, x2, y2] = nums[..]
+                && left < right
+                && top < bottom
+            {
+                let screen = RECT { left: x, top: y, right: x2, bottom: y2 };
+                st.areas.push(ScreenArea { work: RECT { left, top, right, bottom }, screen });
             }
         }
     }
@@ -206,14 +213,13 @@ fn hide_verified(hwnd: HWND) {
             return;
         }
         let flags = SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
-        if IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+        // Kiểu `Async`: Explorer đang bận không được làm đứng thanh.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_ASYNCWINDOWPOS);
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
     }
 }
 
-fn current_work_areas() -> Vec<RECT> {
+fn current_areas() -> Vec<ScreenArea> {
     unsafe extern "system" fn collect(hmon: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -222,7 +228,7 @@ fn current_work_areas() -> Vec<RECT> {
         // SAFETY: `hmon` và `lparam` hợp lệ trong lượt duyệt đồng bộ.
         unsafe {
             if GetMonitorInfoW(hmon, &mut info).as_bool() {
-                (*(lparam.0 as *mut Vec<RECT>)).push(info.rcWork);
+                (*(lparam.0 as *mut Vec<ScreenArea>)).push(ScreenArea { work: info.rcWork, screen: info.rcMonitor });
             }
         }
         BOOL(1)
@@ -287,7 +293,9 @@ pub fn restore_now() {
     std::thread::sleep(SHOW_SETTLE);
     if let Some(st) = saved {
         set_autohide(st.autohide);
-        for mut area in st.work_areas {
+        let now = current_areas();
+        let fits = |a: &ScreenArea| now.iter().any(|n| n.screen == a.screen);
+        for mut area in st.areas.into_iter().filter(fits).map(|a| a.work) {
             // SAFETY: Khôi phục vùng làm việc gốc của từng màn hình.
             unsafe {
                 let _ = SystemParametersInfoW(
@@ -298,13 +306,28 @@ pub fn restore_now() {
                 );
             }
         }
-    } else {
-        set_autohide(false);
     }
 
     if let Some(p) = path {
         let _ = fs::remove_file(p);
     }
+}
+
+/// Lệnh `--restore`. Thanh đang chạy thì bảo nó tự thoát và trả lại taskbar, vì nó sẽ ẩn taskbar lại ngay.
+pub fn restore_command(bar_class: PCWSTR) {
+    // SAFETY: Chỉ tìm cửa sổ theo lớp và gửi thông điệp đóng không chặn.
+    unsafe {
+        if let Ok(bar) = FindWindowW(bar_class, None) {
+            let _ = PostMessageW(Some(bar), WM_CLOSE, WPARAM(0), LPARAM(0));
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if !IsWindow(Some(bar)).as_bool() {
+                    return;
+                }
+            }
+        }
+    }
+    restore_now();
 }
 
 /// Chạy ở chế độ tiến trình canh chừng (`--guard <parent_pid>`).
@@ -399,6 +422,23 @@ impl TaskbarHider {
             self.hide();
         } else {
             self.restore();
+        }
+    }
+
+    /// Explorer vừa khởi động lại: taskbar của nó là cửa sổ mới, thuộc tiến trình mới.
+    pub fn explorer_restarted(&mut self) {
+        if self.hidden {
+            self.last_hide.clear();
+            self.cover(&find_taskbars());
+        }
+    }
+
+    fn cover(&mut self, bars: &[HWND]) {
+        self.install_hooks(bars);
+        set_autohide(true);
+        for &hwnd in bars {
+            hide_verified(hwnd);
+            self.last_hide.insert(hwnd.0 as isize, Instant::now());
         }
     }
 
@@ -527,7 +567,7 @@ impl TaskbarHider {
         if !path.exists() {
             let st = SavedState {
                 autohide: get_autohide(),
-                work_areas: current_work_areas(),
+                areas: current_areas(),
             };
             if save_state(&path, &st).is_err() {
                 return;
@@ -549,17 +589,15 @@ impl TaskbarHider {
         self.stop_event = stop_ev;
         self._guard_child = guard_child;
 
-        let bars = find_taskbars();
-        self.install_hooks(&bars);
-        set_autohide(true);
-        for hwnd in bars {
-            hide_verified(hwnd);
-            self.last_hide.insert(hwnd.0 as isize, Instant::now());
-        }
+        self.cover(&find_taskbars());
         self.hidden = true;
     }
 
     pub fn restore(&mut self) {
+        // Lúc thoát được gọi nhiều lần; lần sau không còn bản lưu để biết người dùng có bật tự ẩn hay không.
+        if !self.hidden {
+            return;
+        }
         self.remove_hooks();
         self.last_hide.clear();
         if let Some(ev) = self.stop_event.take() {

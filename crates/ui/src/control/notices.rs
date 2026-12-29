@@ -337,7 +337,7 @@ impl CcInner {
 
         self.paint_glow(rt, b, CcHit::Today, &rrect(EDGE, 5.0, CARD_W, DATE_H - 10.0, rad));
         t.draw(rt, &now.format_full_date(), &t.heading_fmt, (PAD, 0.0, 180.0, DATE_H), &b.text);
-        t.draw(rt, &now.format_time(true), &t.age_fmt, (CC_W - PAD - 90.0, 0.0, 90.0, DATE_H), &b.muted);
+        t.draw(rt, &now.format_time(style.show_seconds), &t.age_fmt, (CC_W - PAD - 90.0, 0.0, 90.0, DATE_H), &b.muted);
 
         let name = format!("Tháng {}, {}", month.month, month.year);
         t.draw(rt, &name, &t.status_fmt, (PAD, DATE_H, 160.0, MONTH_H), &b.text);

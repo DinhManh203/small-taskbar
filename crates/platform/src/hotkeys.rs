@@ -271,10 +271,16 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
                 *solo = false;
             }
             let win_down = || held(VK_LWIN) || held(VK_RWIN);
+            let plain = || ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(held);
             if NUMBER_KEYS.load(Ordering::Acquire)
                 && (b'1' as u32..=b'9' as u32).contains(&kbd.vkCode)
                 && win_down()
+                && plain()
             {
+                // Giữ phím lâu thì Windows lặp lại nó; cửa sổ không được thu nhỏ rồi mở ra liên tục.
+                if LETTER_HELD.swap(kbd.vkCode, Ordering::AcqRel) == kbd.vkCode {
+                    return LRESULT(1);
+                }
                 send_mask_tap();
                 if notify(WM_APP_HOTKEY, (kbd.vkCode - b'1' as u32 + 1) as usize) {
                     return LRESULT(1);
@@ -284,7 +290,7 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
             if SEARCH_KEY.load(Ordering::Acquire)
                 && let Some((_, panel)) = PANEL_KEYS.into_iter().find(|(k, _)| u32::from(k.0) == kbd.vkCode)
                 && win_down()
-                && ![VK_SHIFT, VK_CONTROL, VK_MENU].into_iter().any(held)
+                && plain()
             {
                 if LETTER_HELD.swap(kbd.vkCode, Ordering::AcqRel) == kbd.vkCode {
                     return LRESULT(1);

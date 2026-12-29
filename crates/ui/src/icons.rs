@@ -273,7 +273,6 @@ pub fn draw_battery(
     brush: &ID2D1Brush,
 ) {
     let percent = bat.percent;
-    let charging = bat.charging;
     let w = size * 0.86;
     let h = size * 0.50;
     let x0 = cx - w * 0.5 - 1.0;
@@ -309,7 +308,7 @@ pub fn draw_battery(
         let max_fw = (w - pad * 2.0).max(1.0);
         let fw = max_fw * (f32::from(percent.min(100)) / 100.0);
         if fw > 0.5 {
-            let fill_color = if charging {
+            let fill_color = if bat.plugged {
                 D2D1_COLOR_F { r: 0.30, g: 0.82, b: 0.55, a: 1.0 }
             } else if percent <= 20 {
                 D2D1_COLOR_F { r: 0.96, g: 0.36, b: 0.33, a: 1.0 }

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use taskbar_core::data::{IconBitmap, Pic};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -60,12 +61,16 @@ impl Drop for OwnedIcon {
     }
 }
 
+/// Icon tạm được hỏi lại trong khoảng này, tính từ lúc thấy cửa sổ.
+const SETTLE: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
 pub struct IconCache {
     /// Cỡ icon (điểm ảnh) đang lưu; đổi DPI thì phải trích lại.
     px: u32,
     by_exe: HashMap<String, Option<Pic>>,
-    by_hwnd: HashMap<isize, Pic>,
+    /// Icon của cửa sổ. Có mốc thời gian là icon tạm, cửa sổ có thể đặt icon riêng muộn hơn một chút.
+    by_hwnd: HashMap<isize, (Pic, Option<Instant>)>,
 }
 
 impl IconCache {
@@ -79,14 +84,19 @@ impl IconCache {
 
     pub fn get(&mut self, hwnd: HWND, exe_path: &str) -> Option<Pic> {
         let key = hwnd.0 as isize;
-        if let Some(pic) = self.by_hwnd.get(&key) {
-            return Some(pic.clone());
-        }
-        if let Some(pic) = window_hicon(hwnd).and_then(|h| hicon_to_pic(h, self.px)) {
+        let since = match self.by_hwnd.get(&key) {
+            Some((pic, None)) => return Some(pic.clone()),
+            Some((pic, Some(at))) if at.elapsed() > SETTLE => return Some(pic.clone()),
+            Some((_, at)) => *at,
+            None => Some(Instant::now()),
+        };
+        if let Some((h, own)) = window_hicon(hwnd)
+            && let Some(pic) = hicon_to_pic(h, self.px)
+        {
             if self.by_hwnd.len() >= 96 {
                 self.by_hwnd.clear();
             }
-            self.by_hwnd.insert(key, pic.clone());
+            self.by_hwnd.insert(key, (pic.clone(), since.filter(|_| !own)));
             return Some(pic);
         }
         let exe_key = exe_path.to_ascii_lowercase();
@@ -109,7 +119,8 @@ impl IconCache {
     }
 }
 
-fn window_hicon(hwnd: HWND) -> Option<HICON> {
+/// Icon của cửa sổ, và có phải do chính cửa sổ đặt không (`false` là icon chung của lớp).
+fn window_hicon(hwnd: HWND) -> Option<(HICON, bool)> {
     for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
         let mut res = 0usize;
         // SAFETY: Chờ tối đa 40 ms để app treo không làm khựng thanh taskbar.
@@ -125,14 +136,14 @@ fn window_hicon(hwnd: HWND) -> Option<HICON> {
             )
         };
         if ok.0 != 0 && res != 0 {
-            return Some(HICON(res as *mut _));
+            return Some((HICON(res as *mut _), true));
         }
     }
     for idx in [GCLP_HICON, GCLP_HICONSM] {
         // SAFETY: Đọc handle icon lớp cửa sổ từ HWND hợp lệ.
         let raw = unsafe { GetClassLongPtrW(hwnd, idx) };
         if raw != 0 {
-            return Some(HICON(raw as *mut _));
+            return Some((HICON(raw as *mut _), false));
         }
     }
     None

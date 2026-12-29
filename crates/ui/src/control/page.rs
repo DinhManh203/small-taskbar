@@ -329,7 +329,11 @@ impl CcInner {
         let row = &rows[i];
         match row.kind {
             RowKind::Heading | RowKind::Info => CcHit::None,
-            RowKind::Level { .. } => CcHit::Level(i),
+            RowKind::Level { .. } => {
+                let (left, width) = level_track();
+                let on_track = (left - 8.0..=left + width + 8.0).contains(&x) && list_y >= top + 20.0;
+                if on_track { CcHit::Level(i) } else { CcHit::None }
+            }
             RowKind::Link { need, .. } if v.is_open(row) && list_y >= top + ROW_H => {
                 if in_rect(button_rect(need, top), x, list_y) {
                     CcHit::RowButton(i)

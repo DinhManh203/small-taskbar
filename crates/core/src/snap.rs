@@ -33,19 +33,34 @@ pub struct SnapTracker {
     pub groups: Vec<SnapGroup>,
     /// Ô gần nhất của từng cửa sổ, kể cả khi đang thu nhỏ.
     known: Vec<(isize, SnapSpot)>,
+    /// Cửa sổ còn sống nhưng đang ở desktop ảo khác nên không có trong danh sách.
+    away: Vec<isize>,
 }
 
 impl SnapTracker {
+    /// Các cửa sổ cần biết còn sống hay không khi chúng vắng mặt trong danh sách.
+    pub fn tracked(&self) -> impl Iterator<Item = isize> + '_ {
+        self.known.iter().map(|k| k.0)
+    }
+
+    pub fn set_away(&mut self, away: Vec<isize>) {
+        self.away = away;
+    }
+
     /// `windows` theo z-order (trên cùng trước). Trả về `true` nếu các nhóm có đổi.
     pub fn update(&mut self, windows: &[WindowEntry]) -> bool {
         let before = self.groups.clone();
         let live = |hwnd: isize| windows.iter().find(|w| w.hwnd == hwnd);
+        let away = |hwnd: isize| self.away.contains(&hwnd) && live(hwnd).is_none();
         // Cửa sổ thu nhỏ vẫn thuộc nhóm; đóng, phóng to hay kéo ra khỏi ô thì nhóm tan.
         self.groups.retain_mut(|g| {
             let moved: Option<Vec<_>> = g
                 .members
                 .iter()
                 .map(|&(hwnd, spot)| {
+                    if away(hwnd) {
+                        return Some((hwnd, spot));
+                    }
                     let w = live(hwnd)?;
                     Some((hwnd, w.snap.or(w.minimized.then_some(spot))?))
                 })
@@ -78,7 +93,7 @@ impl SnapTracker {
                 self.groups.push(group);
             }
         }
-        self.known.retain(|k| live(k.0).is_some_and(|w| w.snap.is_none() && w.minimized));
+        self.known.retain(|k| away(k.0) || live(k.0).is_some_and(|w| w.snap.is_none() && w.minimized));
         self.known.extend(snapped);
         // Thứ tự trái sang phải, trên xuống dưới để không phụ thuộc cửa sổ nào vào ô trước.
         for g in &mut self.groups {
@@ -142,6 +157,24 @@ mod tests {
         // Đóng một cửa sổ thì chỉ nhóm của nó tan.
         assert!(t.update(&[win(1, LEFT), win(3, LEFT), win(4, RIGHT)]));
         assert_eq!(ids(&t), [[3, 4]]);
+    }
+
+    #[test]
+    fn groups_survive_a_visit_to_another_desktop() {
+        let mut t = SnapTracker::default();
+        t.update(&[win(2, RIGHT), win(1, LEFT)]);
+        let mut away: Vec<isize> = t.tracked().collect();
+        away.sort();
+        assert_eq!(away, [1, 2]);
+        t.set_away(away);
+        assert!(!t.update(&[win(3, None)]));
+        t.set_away(Vec::new());
+        assert!(!t.update(&[win(2, RIGHT), win(1, LEFT)]));
+        assert_eq!(ids(&t), [[1, 2]]);
+        // Đóng khi đang ở desktop khác thì nhóm vẫn tan.
+        t.set_away(vec![1]);
+        assert!(t.update(&[]));
+        assert!(ids(&t).is_empty());
     }
 
     #[test]

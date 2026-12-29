@@ -190,11 +190,20 @@ impl PreviewWindow {
     /// `true` nếu vừa xếp lại.
     pub fn refresh(&self, items: Vec<PreviewItem>) -> bool {
         let st = &self.state;
-        let unchanged = {
+        if !self.is_visible() {
+            return false;
+        }
+        let (framed, titled) = {
             let now = st.items.borrow();
-            now.len() == items.len() && now.iter().zip(&items).all(|(a, b)| a.looks_like(b))
+            let all = |same: fn(&PreviewItem, &PreviewItem) -> bool| now.iter().zip(&items).all(|(a, b)| same(a, b));
+            (now.len() == items.len() && all(PreviewItem::same_frame), all(PreviewItem::same_titles))
         };
-        if unchanged || !self.is_visible() {
+        if framed {
+            // Chỉ tiêu đề đổi thì vẽ lại chữ, giữ nguyên ảnh và nút đang trỏ.
+            if !titled {
+                *st.items.borrow_mut() = items;
+                st.paint();
+            }
             return false;
         }
         let shown = st.place.get().is_some_and(|place| st.show(items, place));

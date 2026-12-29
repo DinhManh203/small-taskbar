@@ -203,11 +203,11 @@ impl Config {
              [bar]\n\
              edge = \"{}\"\n\
              full_width = {}\n\
-             width = {:.0}\n\
-             height = {:.0}\n\
-             gap = {:.0}\n\
-             apron = {:.0}\n\
-             radius = {:.0}\n\
+             width = {}\n\
+             height = {}\n\
+             gap = {}\n\
+             apron = {}\n\
+             radius = {}\n\
              show_border = {}\n\
              reserve_space = {}\n\
              show_seconds = {}\n\
@@ -221,8 +221,8 @@ impl Config {
              [theme]\n\
              # translucent | solid | wallpaper\n\
              mode = \"{}\"\n\
-             glass_blur = {:.1}\n\
-             glass_opacity = {:.2}\n\
+             glass_blur = {}\n\
+             glass_opacity = {}\n\
              follow_wallpaper_accent = {}\n\
              \n\
              [behavior]\n\
@@ -303,7 +303,7 @@ mod tests {
             edge: Edge::Bottom,
             full_width: false,
             width: 1100.0,
-            height: 44.0,
+            height: 41.5,
             gap: 8.0,
             radius: 4.0,
             show_border: false,
@@ -313,8 +313,8 @@ mod tests {
             shell_buttons: false,
             start_all_apps: true,
             theme: ThemeMode::Translucent,
-            glass_blur: 24.0,
-            glass_opacity: 0.62,
+            glass_blur: 24.25,
+            glass_opacity: 0.625,
             ..Config::default()
         };
         let parsed = Config::parse_toml(&orig.to_toml());

@@ -29,12 +29,14 @@ pub struct PreviewItem {
 }
 
 impl PreviewItem {
-    /// Cùng cửa sổ, tiêu đề và chỗ đứng thì không cần xếp lại.
-    pub fn looks_like(&self, o: &Self) -> bool {
-        let same = |(a, b): (&WindowEntry, &WindowEntry)| {
-            a.hwnd == b.hwnd && a.title == b.title && a.minimized == b.minimized
-        };
+    /// Cùng cửa sổ và chỗ đứng thì không cần xếp lại.
+    pub fn same_frame(&self, o: &Self) -> bool {
+        let same = |(a, b): (&WindowEntry, &WindowEntry)| a.hwnd == b.hwnd && a.minimized == b.minimized;
         self.parts == o.parts && self.windows.len() == o.windows.len() && self.windows.iter().zip(&o.windows).all(same)
+    }
+
+    pub fn same_titles(&self, o: &Self) -> bool {
+        self.windows.iter().map(|w| &w.title).eq(o.windows.iter().map(|w| &w.title))
     }
 
     fn snapped(snap: &SnapGroup, apps: &[AppGroup]) -> Option<Self> {
@@ -139,7 +141,7 @@ mod tests {
         assert_eq!(items[1].group, Some((1920.0, 1040.0)));
         assert_eq!(items[1].windows.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(items[1].parts[1], RectF { x: 0.5, y: 0.0, w: 0.5, h: 1.0 });
-        assert!(items[1].looks_like(&of(1)[1]));
+        assert!(items[1].same_frame(&of(1)[1]));
         assert_eq!(of(3).len(), 1);
     }
 

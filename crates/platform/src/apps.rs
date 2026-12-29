@@ -6,9 +6,11 @@ use std::mem::size_of;
 use std::path::Path;
 
 use taskbar_core::data::{SnapSpot, WindowEntry};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -28,14 +30,14 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
     GetClassNameW, GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow,
     IsWindowArranged,
     IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
     SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SetWindowPos, ShowWindowAsync, SwitchToThisWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, HSTRING, PWSTR, w};
 
@@ -266,6 +268,23 @@ fn snap_spot(hwnd: HWND, minimized: bool) -> Option<SnapSpot> {
     }
 }
 
+/// Cửa sổ còn mở nhưng đang ở desktop ảo khác.
+pub fn is_on_other_desktop(raw_hwnd: isize) -> bool {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Chỉ đọc thuộc tính cửa sổ; handle đã đóng thì trả về `false`.
+    unsafe { IsWindowVisible(hwnd).as_bool() && cloak_of(hwnd) & DWM_CLOAKED_SHELL != 0 }
+}
+
+fn cloak_of(hwnd: HWND) -> u32 {
+    let mut cloaked = 0u32;
+    let size = size_of::<u32>() as u32;
+    // SAFETY: Bộ đệm `u32` đúng cỡ của `DWMWA_CLOAKED`.
+    unsafe {
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size);
+    }
+    cloaked
+}
+
 fn is_taskbar_window(hwnd: HWND) -> bool {
     // SAFETY: Chỉ đọc thuộc tính cửa sổ từ handle hiện tại.
     unsafe {
@@ -280,14 +299,7 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
         if !owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0 == 0) {
             return false;
         }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
+        if cloak_of(hwnd) != 0 {
             return false;
         }
         let mut class = [0u16; 64];
@@ -392,25 +404,78 @@ fn file_description(path: &str) -> Option<String> {
     }
 }
 
-/// Kiểm tra cửa sổ foreground có phủ kín màn hình chính (game / video F11) để tự tắt kính mờ.
-pub fn is_foreground_fullscreen(mon: MonitorRect, own_hwnds: &[isize]) -> bool {
+/// Cửa sổ có phủ kín màn hình không. Cửa sổ phóng to bình thường cũng phủ kín khi thanh không giữ chỗ,
+/// nhưng nó vẫn còn thanh tiêu đề.
+fn covers(hwnd: HWND, mon: MonitorRect) -> bool {
+    let mut r = RECT::default();
+    // SAFETY: Chỉ đọc khung và kiểu của cửa sổ; `r` nằm trên stack.
+    unsafe {
+        let titled = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
+        if (titled && IsZoomed(hwnd).as_bool()) || GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+    }
+    r.left <= mon.x && r.top <= mon.y && r.right >= mon.x + mon.w && r.bottom >= mon.y + mon.h
+}
+
+fn is_desktop_class(class: &str) -> bool {
+    matches!(class, "Progman" | "WorkerW")
+}
+
+/// Cửa sổ trên cùng của màn hình `mon` có phủ kín nó không, khi người dùng đang làm việc ở màn hình khác.
+fn top_window_covers(mon: MonitorRect) -> bool {
+    struct Ctx {
+        mon: MonitorRect,
+        screen: HMONITOR,
+        covered: bool,
+    }
+
+    unsafe extern "system" fn look(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` trỏ tới `Ctx` sống trong lượt duyệt đồng bộ; còn lại chỉ đọc trạng thái cửa sổ.
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            if !is_taskbar_window(hwnd) {
+                // Hiện màn hình nền (Win+D) đưa nền lên trên mọi cửa sổ.
+                let desktop = IsWindowVisible(hwnd).as_bool() && is_desktop_class(&shell_ui::class_of(hwnd));
+                return BOOL(i32::from(!desktop));
+            }
+            if IsIconic(hwnd).as_bool() || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != ctx.screen {
+                return BOOL(1);
+            }
+            ctx.covered = covers(hwnd, ctx.mon);
+            // Cửa sổ nhỏ luôn nằm trên cùng (video thu nhỏ) không nói lên cửa sổ bên dưới.
+            let floating = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+            BOOL(i32::from(!ctx.covered && floating))
+        }
+    }
+
+    // SAFETY: `EnumWindows` duyệt đồng bộ từ trên xuống và không giữ con trỏ `ctx`.
+    unsafe {
+        let centre = POINT { x: mon.x + mon.w / 2, y: mon.y + mon.h / 2 };
+        let screen = MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST);
+        let mut ctx = Ctx { mon, screen, covered: false };
+        let _ = EnumWindows(Some(look), LPARAM((&raw mut ctx) as isize));
+        ctx.covered
+    }
+}
+
+/// Màn hình chính có đang bị một cửa sổ phủ kín (game / video F11) không, để thanh nhường chỗ.
+pub fn is_fullscreen(mon: MonitorRect, own_hwnds: &[isize]) -> bool {
     // SAFETY: Truy vấn khung cửa sổ foreground hiện tại.
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() || own_hwnds.contains(&(fg.0 as isize)) || fg == GetShellWindow() {
+        if fg.0.is_null() || own_hwnds.contains(&(fg.0 as isize)) {
             return false;
         }
         let mut class = [0u16; 64];
         let n = GetClassNameW(fg, &mut class) as usize;
         let cls = String::from_utf16_lossy(&class[..n]);
-        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") || shell_ui::is_overlay_class(&cls) {
+        if cls == "Shell_TrayWnd" || shell_ui::is_overlay_class(&cls) {
             return false;
         }
-        let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
-            return false;
-        }
-        r.left <= mon.x && r.top <= mon.y && r.right >= mon.x + mon.w && r.bottom >= mon.y + mon.h
+        let centre = POINT { x: mon.x + mon.w / 2, y: mon.y + mon.h / 2 };
+        let here = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST);
+        if is_desktop_class(&cls) || !here { top_window_covers(mon) } else { covers(fg, mon) }
     }
 }
 
@@ -422,7 +487,7 @@ pub fn activate_or_toggle(raw_hwnd: isize) {
             return;
         }
         if !IsIconic(hwnd).as_bool() && foreground_main_window() == hwnd {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
         } else {
             activate(raw_hwnd);
         }
@@ -437,8 +502,11 @@ pub fn activate(raw_hwnd: isize) {
         if !IsWindow(Some(hwnd)).as_bool() {
             return;
         }
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        // Gọi kiểu `Async` ở mọi chỗ đổi trạng thái cửa sổ: ứng dụng đang treo không được làm đứng thanh.
+        if IsIconic(hwnd).as_bool() && !ShowWindowAsync(hwnd, SW_RESTORE).as_bool() {
+            // Windows không cho đổi trạng thái cửa sổ quyền quản trị, chỉ cho chuyển sang nó.
+            SwitchToThisWindow(hwnd, true);
+            return;
         }
         let popup = GetLastActivePopup(hwnd);
         let target = if IsWindowVisible(popup).as_bool() { popup } else { hwnd };
@@ -456,7 +524,7 @@ pub fn activate_all(hwnds: &[isize], lead: isize) {
         // SAFETY: Chỉ đổi trạng thái và thứ tự cửa sổ; handle đã đóng thì các lời gọi báo lỗi và được bỏ qua.
         unsafe {
             if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
             }
             // Cửa sổ vốn luôn nằm trên cùng thì đã ở trước, không được làm mất trạng thái đó.
             if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
@@ -477,10 +545,9 @@ pub fn toggle_min_max(raw_hwnd: isize) {
             return;
         }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
+            activate(raw_hwnd);
         } else {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
         }
     }
 }
@@ -497,7 +564,7 @@ pub fn maximize(raw_hwnd: isize) {
         } else {
             SW_MAXIMIZE
         };
-        let _ = ShowWindow(hwnd, cmd);
+        let _ = ShowWindowAsync(hwnd, cmd);
         let _ = SetForegroundWindow(hwnd);
     }
 }

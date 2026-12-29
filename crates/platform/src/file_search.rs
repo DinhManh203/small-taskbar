@@ -1,6 +1,6 @@
 //! Tìm tệp và thư mục trong kho chỉ mục của Windows, cùng nguồn với ô tìm kiếm gốc. Chỉ đọc trên máy.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 use std::path::Path;
@@ -128,12 +128,15 @@ fn path_of(url: &str) -> Option<String> {
 }
 
 type Icons = (Option<Pic>, Option<Pic>);
+const MAX_ICONS: usize = 256;
 
 #[derive(Default)]
 struct Searcher {
     session: RefCell<Option<IDBCreateCommand>>,
-    /// Icon theo đuôi tệp; chương trình và lối tắt có icon riêng nên nhớ theo đường dẫn.
+    /// Icon theo đuôi tệp; chương trình, lối tắt và thư mục có icon riêng nên nhớ theo đường dẫn.
     icons: RefCell<HashMap<String, Icons>>,
+    /// Cỡ của các icon đang nhớ; đổi tỉ lệ màn hình thì phải lấy lại.
+    sizes: Cell<(u32, u32)>,
 }
 
 impl Searcher {
@@ -156,11 +159,22 @@ impl Searcher {
     fn icons_for(&self, path: &str, folder: bool, sizes: (u32, u32)) -> Icons {
         let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let key = match ext.as_str() {
-            _ if folder => r"\".to_owned(),
+            _ if folder => path.to_lowercase(),
             "exe" | "lnk" | "url" | "ico" | "msc" => path.to_lowercase(),
             _ => ext,
         };
-        self.icons.borrow_mut().entry(key).or_insert_with(|| icons::path_icon_pair(path, sizes)).clone()
+        let mut known = self.icons.borrow_mut();
+        if self.sizes.replace(sizes) != sizes || known.len() >= MAX_ICONS {
+            known.clear();
+        }
+        if let Some(icons) = known.get(&key) {
+            return icons.clone();
+        }
+        let icons = icons::path_icon_pair(path, sizes);
+        if icons.0.is_some() {
+            known.insert(key, icons.clone());
+        }
+        icons
     }
 
     fn find(&self, typed: &str, sizes: (u32, u32)) -> Vec<StartApp> {

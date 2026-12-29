@@ -38,6 +38,16 @@ Công tắc mới trong menu chuột phải của thanh: "Nút Tìm kiếm, Thô
 
 Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. Thanh chỉ đọc file `%LOCALAPPDATA%\WirelessBattery\status.json` do BatteryHub ghi. Thiết bị đã có thẻ thì icon của nó không hiện lại trong khay. BatteryHub đóng thì thẻ tự ẩn.
 
+### Rà soát toàn dự án (29/12/2026)
+
+- Mỗi lần mở Start, thanh quét lại khoảng 200 ứng dụng, tốn chừng 0,6 giây xử lý, nên nhấn phím Windows liên tục làm CPU tăng. Nay dùng lại danh sách trong 15 giây.
+- Tắt máy khi thanh đang chạy để lại taskbar gốc ở chế độ tự ẩn; thoát thanh làm mất lựa chọn tự ẩn của người dùng.
+- Alt+F4 trên Start, bảng nhanh hoặc menu làm chúng không mở lại được.
+- File cấu hình không đọc được bị ghi đè bằng mặc định; bấm menu ghi đè lên phần vừa sửa trong file.
+- Explorer khởi động lại hoặc ứng dụng treo có thể làm thanh tắt hoặc đứng.
+- Thanh đè lên cửa sổ toàn màn hình khi focus ở màn hình khác.
+- Các lỗi nhỏ hơn ở biểu tượng pin và mạng, icon ứng dụng, tìm tệp, Wi-Fi, kéo nút, nhóm chia màn hình, menu dài, âm lượng, giây trên đồng hồ, Win+số.
+
 ## File đã sửa
 
 | File | Nội dung |
@@ -60,7 +70,7 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Thanh mới, thẻ pin, bảng icon ẩn | Đạt, xem bằng ảnh chụp |
 | Đóng và mở lại thanh | Đạt |
 | Explorer tự hiện lại taskbar (giả lập 3 lần) | Đạt, ẩn lại sau 2–3 ms, không mất focus |
-| Giả lập thông điệp Explorer khởi động lại | Đạt, taskbar gốc hiện rồi ẩn vài lần trong 2 giây đầu, chủ yếu ngoài mép màn hình, rồi ẩn hẳn |
+| Giả lập thông điệp Explorer khởi động lại | Đạt, thanh chạy tiếp và taskbar gốc vẫn ẩn |
 | CPU khi máy đang dùng | 0,59% một nhân |
 | Nút Tìm kiếm khi game quyền quản trị ở trước, bản trước khi sửa | Lỗi: bấm giả lập không mở gì |
 | Mở tìm kiếm gốc bằng Win+S từ nút, game quyền quản trị ở trước | Đạt, người dùng bấm thật |
@@ -78,6 +88,14 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Task View (Win+Tab) không làm thanh tụt lớp | Đạt |
 | Bấm thẻ pin để mở BatteryHub | Đạt |
 | Chuyển thanh giữa mép trên và mép dưới (4 lần) | Đạt sau khi sửa: cửa sổ phóng to theo đúng mép mới sau khoảng nửa giây |
+| Giả lập Windows tắt máy | Đạt, taskbar gốc hiện lại, tự ẩn đã tắt, vùng làm việc về như cũ |
+| `--restore` khi thanh đang chạy | Đạt, thanh tự thoát và trả lại taskbar |
+| Nhấn phím Windows 5 lần mỗi giây (giả lập) | Thanh dùng khoảng 1,5% CPU cả máy, trước khi sửa là 3,1–3,7% |
+| Đóng Start, bảng thông báo, menu bằng thông điệp của Alt+F4 rồi mở lại | Đạt |
+| Cửa sổ phủ kín màn hình chính, rồi chuyển focus sang màn hình hai | Đạt, thanh nằm dưới cửa sổ đó suốt lúc phủ kín |
+| Bấm nút của ứng dụng đang treo | Đạt, thanh vẫn trả lời |
+| Menu của ứng dụng có 40 cửa sổ | Đạt, cuộn được tới dòng cuối |
+| Chạm hai ngón để chỉnh âm lượng, thanh âm lượng từng ứng dụng, desktop ảo, đổi hình nền thật, pin, Wi-Fi tên không phải UTF-8, nút Ngủ | **Chưa thử** trên máy, chỉ kiểm tra bằng mã |
 | Khởi động lại Windows, khởi động lại Explorer thật | **Chưa thử** |
 
 ## Còn tồn tại
@@ -85,5 +103,7 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 - Khi cửa sổ quyền quản trị (Task Manager) đang ở trước, thanh nhận phím Windows qua phím nóng và giữ focus trong lúc phím được nhấn, nên Start gốc không bật lên; `Win+S` cũng vậy. Khi ứng dụng quyền quản trị chạy toàn màn hình thì thanh không giành focus, bảng gốc vẫn có thể chớp qua rồi được thay.
 - Bảng thông báo không có nút Không làm phiền và Tập trung, vì Windows không cho ứng dụng thường bật hai chức năng này; nút bánh răng mở trang cài đặt thông báo. Bấm một thông báo thì mở ứng dụng đã gửi, không tới đúng nội dung như bảng gốc.
 - Win+B và Win+T không điều khiển được thanh mới bằng bàn phím.
+- Khi thanh chạy quyền thường, nó không đóng hay thu nhỏ được cửa sổ quyền quản trị (Task Manager), vì Windows chặn.
+- Dùng "End process tree" trong Task Manager thì tiến trình canh chừng bị tắt theo, taskbar gốc không tự hiện lại; chạy `TaskbarUI.exe --restore` để trả lại.
 - Chưa có danh sách mở nhanh và nhấp nháy khi ứng dụng cần chú ý.
 - Ảnh của nhóm chia màn hình do thanh tự ghép từ các cửa sổ đang ghim, vì Windows không cho đọc nhóm của nó; ghim một cửa sổ khác vào cùng chỗ thì nhóm cũ được thay bằng nhóm mới.

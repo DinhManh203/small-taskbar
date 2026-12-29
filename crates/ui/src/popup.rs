@@ -1,0 +1,772 @@
+//! Cửa sổ nổi bo góc 4 px, không viền, kính mờ Translucent dùng chung cho **menu chuột phải** và **tooltip**.
+
+use std::cell::{Cell, RefCell};
+use std::mem::size_of;
+use std::rc::Rc;
+
+use taskbar_core::color::{Color, Palette};
+use taskbar_core::data::{MenuAction, MenuItem};
+use windows::Foundation::Numerics::Vector2;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
+    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
+};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1RenderTarget,
+};
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, DeleteObject, HBRUSH, SetWindowRgn};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Interface, PCWSTR, w};
+
+use crate::glass::{self, GlassBrush};
+use crate::painter::WarpPainter;
+use crate::text::TextEngine;
+
+const MENU_CLASS: PCWSTR = w!("TaskbarUiPopupMenu");
+const TIP_CLASS: PCWSTR = w!("TaskbarUiTooltip");
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const MENU_W: f32 = 228.0;
+const ITEM_H: f32 = 30.0;
+const SEP_H: f32 = 9.0;
+const PAD: f32 = 5.0;
+
+fn d2d_color(c: Color) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(c.r) / 255.0,
+        g: f32::from(c.g) / 255.0,
+        b: f32::from(c.b) / 255.0,
+        a: c.a.clamp(0.0, 1.0),
+    }
+}
+
+fn solid(rt: &ID2D1RenderTarget, c: Color) -> Option<ID2D1Brush> {
+    // SAFETY: `rt` đang trong `BeginDraw`.
+    unsafe { rt.CreateSolidColorBrush(&d2d_color(c), None).ok().map(Into::into) }
+}
+
+fn apply_round_region(hwnd: HWND, phys_w: i32, phys_h: i32, radius_px: i32) {
+    // SAFETY: Khi `SetWindowRgn` thành công, Windows sở hữu `rgn`.
+    unsafe {
+        let rgn = if radius_px > 0 {
+            CreateRoundRectRgn(0, 0, phys_w + 1, phys_h + 1, radius_px * 2, radius_px * 2)
+        } else {
+            CreateRectRgn(0, 0, phys_w.max(1), phys_h.max(1))
+        };
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), false) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
+    }
+}
+
+fn ensure_classes() -> HINSTANCE {
+    // SAFETY: Đăng ký hai lớp cửa sổ popup tĩnh trên cùng tiến trình.
+    unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let menu_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(menu_wnd_proc),
+            hInstance: hinst,
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: MENU_CLASS,
+            ..Default::default()
+        };
+        let tip_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(tip_wnd_proc),
+            hInstance: hinst,
+            hCursor: cursor,
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: TIP_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&menu_wc);
+        let _ = RegisterClassExW(&tip_wc);
+        hinst
+    }
+}
+
+struct VisualStack {
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    clip_geom: CompositionRoundedRectangleGeometry,
+    clip: CompositionGeometricClip,
+    glass_visual: SpriteVisual,
+    content_visual: SpriteVisual,
+    brush: CompositionSurfaceBrush,
+    surface: RefCell<Option<CompositionDrawingSurface>>,
+    glass_brush: RefCell<Option<GlassBrush>>,
+}
+
+struct GlassStyle {
+    radius_px: f32,
+    enabled: bool,
+    blur_sigma: f32,
+}
+
+impl VisualStack {
+    fn new(comp: &Compositor, hwnd: HWND) -> windows::core::Result<Self> {
+        let interop: ICompositorDesktopInterop = comp.cast()?;
+        // SAFETY: `hwnd` thuộc cùng luồng STA đã có `DispatcherQueueController`.
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
+        let root = comp.CreateContainerVisual()?;
+        target.SetRoot(&root)?;
+        let clip_geom = comp.CreateRoundedRectangleGeometry()?;
+        let clip = comp.CreateGeometricClipWithGeometry(&clip_geom)?;
+        root.SetClip(&clip)?;
+        let glass_visual = comp.CreateSpriteVisual()?;
+        let content_visual = comp.CreateSpriteVisual()?;
+        let brush = comp.CreateSurfaceBrush()?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        content_visual.SetBrush(&brush)?;
+        let kids = root.Children()?;
+        kids.InsertAtTop(&glass_visual)?;
+        kids.InsertAtTop(&content_visual)?;
+        Ok(Self {
+            _target: target,
+            root,
+            clip_geom,
+            clip,
+            glass_visual,
+            content_visual,
+            brush,
+            surface: RefCell::new(None),
+            glass_brush: RefCell::new(None),
+        })
+    }
+
+    fn sync_size_and_glass(
+        &self,
+        comp: &Compositor,
+        hwnd: HWND,
+        painter: &WarpPainter,
+        phys_w: i32,
+        phys_h: i32,
+        style: GlassStyle,
+    ) -> windows::core::Result<()> {
+        let sz = Vector2 {
+            x: phys_w.max(1) as f32,
+            y: phys_h.max(1) as f32,
+        };
+        self.root.SetSize(sz)?;
+        self.clip_geom.SetSize(sz)?;
+        self.clip_geom.SetCornerRadius(Vector2 {
+            x: style.radius_px.max(0.0),
+            y: style.radius_px.max(0.0),
+        })?;
+        self.glass_visual.SetSize(sz)?;
+        self.content_visual.SetSize(sz)?;
+
+        let applied_glass = style.enabled && glass::set_window_backdrop(hwnd, true);
+        if applied_glass {
+            let need_new = self
+                .glass_brush
+                .borrow()
+                .as_ref()
+                .is_none_or(|g| (g.sigma - style.blur_sigma).abs() > 0.25);
+            if need_new
+                && let Ok(gb) = GlassBrush::create(comp, style.blur_sigma)
+            {
+                let _ = self.glass_visual.SetBrush(&gb.brush);
+                if let Some(old) = self.glass_brush.borrow_mut().replace(gb) {
+                    old.close();
+                }
+            }
+        } else {
+            let _ = glass::set_window_backdrop(hwnd, false);
+            let _ = self
+                .glass_visual
+                .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+            if let Some(old) = self.glass_brush.borrow_mut().take() {
+                old.close();
+            }
+        }
+
+        let new_surface = painter.create_surface(phys_w, phys_h)?;
+        self.brush.SetSurface(&new_surface)?;
+        if let Some(old) = self.surface.borrow_mut().replace(new_surface) {
+            let _ = old.Close();
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let _ = self
+            .brush
+            .SetSurface(None::<&windows::UI::Composition::ICompositionSurface>);
+        if let Some(s) = self.surface.borrow_mut().take() {
+            let _ = s.Close();
+        }
+        let _ = self
+            .glass_visual
+            .SetBrush(None::<&windows::UI::Composition::CompositionBrush>);
+        if let Some(g) = self.glass_brush.borrow_mut().take() {
+            g.close();
+        }
+        let _ = self.root.SetClip(None::<&windows::UI::Composition::CompositionClip>);
+        let _ = self.clip.Close();
+        let _ = self.clip_geom.Close();
+        let _ = self.brush.Close();
+        let _ = self.content_visual.Close();
+        let _ = self.glass_visual.Close();
+        let _ = self.root.Close();
+    }
+}
+
+struct MenuState {
+    compositor: Compositor,
+    painter: Rc<WarpPainter>,
+    text: Rc<TextEngine>,
+    visuals: VisualStack,
+    items: RefCell<Vec<MenuItem>>,
+    rects: RefCell<Vec<(f32, f32)>>,
+    hovered: Cell<Option<usize>>,
+    palette: Cell<Palette>,
+    radius: Cell<f32>,
+    show_border: Cell<bool>,
+    scale: Cell<f32>,
+    tracking: Cell<bool>,
+    on_pick: Rc<dyn Fn(MenuAction)>,
+}
+
+pub struct PopupMenu {
+    hwnd: HWND,
+    state: Rc<MenuState>,
+}
+
+impl PopupMenu {
+    pub fn new(
+        comp: &Compositor,
+        painter: Rc<WarpPainter>,
+        text: Rc<TextEngine>,
+        on_pick: impl Fn(MenuAction) + 'static,
+    ) -> windows::core::Result<Self> {
+        let hinst = ensure_classes();
+        // SAFETY: Lớp `MENU_CLASS` đã đăng ký.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                MENU_CLASS,
+                w!("TaskbarUI Menu"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )?
+        };
+        let visuals = VisualStack::new(comp, hwnd)?;
+        let state = Rc::new(MenuState {
+            compositor: comp.clone(),
+            painter,
+            text,
+            visuals,
+            items: RefCell::new(Vec::new()),
+            rects: RefCell::new(Vec::new()),
+            hovered: Cell::new(None),
+            palette: Cell::new(Palette::default()),
+            radius: Cell::new(4.0),
+            show_border: Cell::new(false),
+            scale: Cell::new(1.0),
+            tracking: Cell::new(false),
+            on_pick: Rc::new(on_pick),
+        });
+        let raw = Rc::into_raw(Rc::clone(&state));
+        // SAFETY: Thu hồi đúng một lần trong `WM_NCDESTROY`.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        Ok(Self { hwnd, state })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &self,
+        items: Vec<MenuItem>,
+        anchor_x: i32,
+        anchor_y: i32,
+        mon: (i32, i32, i32, i32),
+        scale: f32,
+        palette: Palette,
+        radius: f32,
+        show_border: bool,
+        glass_on: bool,
+        blur_sigma: f32,
+    ) {
+        let mut y = PAD;
+        let mut rects = Vec::with_capacity(items.len());
+        for it in &items {
+            if it.separator_before {
+                y += SEP_H;
+            }
+            rects.push((y, ITEM_H));
+            y += ITEM_H;
+        }
+        let logical_h = y + PAD;
+        let phys_w = (MENU_W * scale).round().max(1.0) as i32;
+        let phys_h = (logical_h * scale).round().max(1.0) as i32;
+
+        let x = anchor_x.clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
+        let y_px = if anchor_y + phys_h + 4 > mon.1 + mon.3 {
+            (anchor_y - phys_h).max(mon.1 + 4)
+        } else {
+            anchor_y.max(mon.1 + 4)
+        };
+
+        *self.state.items.borrow_mut() = items;
+        *self.state.rects.borrow_mut() = rects;
+        self.state.hovered.set(None);
+        self.state.palette.set(palette);
+        self.state.radius.set(radius);
+        self.state.show_border.set(show_border);
+        self.state.scale.set(scale);
+
+        let _ = self.state.visuals.sync_size_and_glass(
+            &self.state.compositor,
+            self.hwnd,
+            &self.state.painter,
+            phys_w,
+            phys_h,
+            GlassStyle {
+                radius_px: radius * scale,
+                enabled: glass_on,
+                blur_sigma,
+            },
+        );
+        self.state.paint(logical_h);
+
+        // SAFETY: Đặt vị trí, cắt góc 4 px và hiển thị menu.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y_px,
+                phys_w,
+                phys_h,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
+            );
+            apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: Ẩn cửa sổ menu; bỏ qua lỗi.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        self.state.visuals.close();
+        // SAFETY: Phá huỷ cửa sổ popup khi thanh thoát.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+impl MenuState {
+    fn hit(&self, y_px: i32) -> Option<usize> {
+        let y = y_px as f32 / self.scale.get().max(0.1);
+        self.rects
+            .borrow()
+            .iter()
+            .position(|&(top, h)| y >= top && y < top + h)
+    }
+
+    fn paint(&self, logical_h: f32) {
+        let Some(surface) = self.visuals.surface.borrow().clone() else {
+            return;
+        };
+        let scale = self.scale.get().max(0.1);
+        let pal = self.palette.get();
+        let rad = self.radius.get();
+        let show_border = self.show_border.get();
+        let hovered = self.hovered.get();
+        let items = self.items.borrow();
+        let rects = self.rects.borrow();
+        let b = 1.0 / scale;
+
+        let _ = self.painter.repaint(&surface, scale, |rt| {
+            let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(mut_b), Some(red_b), Some(acc_b)) = (
+                solid(rt, pal.popup_bg),
+                solid(rt, pal.hover),
+                solid(rt, pal.divider),
+                solid(rt, pal.text),
+                solid(rt, pal.muted),
+                solid(rt, Color::rgb(0xFF7B72)),
+                solid(rt, pal.accent),
+            ) else {
+                return;
+            };
+            // SAFETY: Mọi đối tượng vẽ hợp lệ trong phiên `BeginDraw`.
+            unsafe {
+                let outer = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: MENU_W,
+                        bottom: logical_h,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                rt.FillRoundedRectangle(&outer, &bg_b);
+                if show_border && let Some(bb) = solid(rt, pal.border) {
+                    rt.DrawRoundedRectangle(&outer, &bb, b, None);
+                }
+                for (i, (item, &(top, h))) in items.iter().zip(rects.iter()).enumerate() {
+                    if item.separator_before {
+                        let sy = top - SEP_H * 0.5;
+                        rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: 10.0,
+                                top: sy,
+                                right: MENU_W - 10.0,
+                                bottom: sy + b,
+                            },
+                            &sep_b,
+                        );
+                    }
+                    if hovered == Some(i) {
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: PAD,
+                                top,
+                                right: MENU_W - PAD,
+                                bottom: top + h,
+                            },
+                            radiusX: rad.min(4.0),
+                            radiusY: rad.min(4.0),
+                        };
+                        rt.FillRoundedRectangle(&rr, &hov_b);
+                    }
+                    if let Some(checked) = item.checked {
+                        let dot_b = if checked { &acc_b } else { &sep_b };
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: 12.0,
+                                    top: top + (h - 8.0) * 0.5,
+                                    right: 20.0,
+                                    bottom: top + (h + 8.0) * 0.5,
+                                },
+                                radiusX: 2.0,
+                                radiusY: 2.0,
+                            },
+                            dot_b,
+                        );
+                    }
+                    let fg = if item.danger {
+                        &red_b
+                    } else if hovered == Some(i) {
+                        &txt_b
+                    } else {
+                        &mut_b
+                    };
+                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, MENU_W - 38.0, h, false) {
+                        rt.DrawTextLayout(
+                            Vector2 { x: 28.0, y: top },
+                            &layout,
+                            fg,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` chứa con trỏ `Rc<MenuState>`.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const MenuState;
+    if ptr.is_null() {
+        // SAFETY: Chưa gắn state.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: Thu hồi đúng một lần khi huỷ menu.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(ptr));
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+    // SAFETY: Giữ refcount sống trong lời gọi hiện tại.
+    let st = unsafe {
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
+            // SAFETY: Tự ẩn khi mất focus.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN if wp.0 == 0x1B => {
+            // Esc
+            // SAFETY: Ẩn menu khi bấm Esc.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !st.tracking.get() {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `tme` hợp lệ.
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    st.tracking.set(true);
+                }
+            }
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let next = st.hit(y);
+            if next != st.hovered.get() {
+                st.hovered.set(next);
+                let h = st.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
+                st.paint(h);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            st.tracking.set(false);
+            if st.hovered.replace(None).is_some() {
+                let h = st.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
+                st.paint(h);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // SAFETY: Đặt con trỏ tay cho menu.
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    let _ = SetCursor(Some(c));
+                }
+            }
+            LRESULT(1)
+        }
+        WM_LBUTTONUP => {
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let action = st
+                .hit(y)
+                .and_then(|i| st.items.borrow().get(i).map(|m| m.action));
+            // SAFETY: Ẩn menu trước khi thực thi lệnh để thao tác không bị che.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            if let Some(a) = action {
+                (st.on_pick)(a);
+            }
+            LRESULT(0)
+        }
+        // SAFETY: Chuyển tiếp mặc định.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+struct TipState {
+    compositor: Compositor,
+    painter: Rc<WarpPainter>,
+    text: Rc<TextEngine>,
+    visuals: VisualStack,
+}
+
+pub struct Tooltip {
+    hwnd: HWND,
+    state: Rc<TipState>,
+}
+
+impl Tooltip {
+    pub fn new(
+        comp: &Compositor,
+        painter: Rc<WarpPainter>,
+        text: Rc<TextEngine>,
+    ) -> windows::core::Result<Self> {
+        let hinst = ensure_classes();
+        // SAFETY: Lớp `TIP_CLASS` đã đăng ký; tooltip không nhận focus.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                TIP_CLASS,
+                w!("TaskbarUI Tip"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )?
+        };
+        let visuals = VisualStack::new(comp, hwnd)?;
+        let state = Rc::new(TipState {
+            compositor: comp.clone(),
+            painter,
+            text,
+            visuals,
+        });
+        let raw = Rc::into_raw(Rc::clone(&state));
+        // SAFETY: Thu hồi đúng một lần trong `WM_NCDESTROY`.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize) };
+        Ok(Self { hwnd, state })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &self,
+        label: &str,
+        center_x: i32,
+        anchor_y: i32,
+        above: bool,
+        mon: (i32, i32, i32, i32),
+        scale: f32,
+        palette: Palette,
+        radius: f32,
+        glass_on: bool,
+        blur_sigma: f32,
+    ) {
+        let text_w = self.state.text.measure_width(label, &self.state.text.tip_fmt, 360.0);
+        let lw = (text_w + 20.0).clamp(48.0, 380.0);
+        let lh = 28.0;
+        let phys_w = (lw * scale).round().max(1.0) as i32;
+        let phys_h = (lh * scale).round().max(1.0) as i32;
+        let x = (center_x - phys_w / 2).clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
+        let y = if above {
+            (anchor_y - phys_h - 6).max(mon.1 + 4)
+        } else {
+            (anchor_y + 6).min(mon.1 + mon.3 - phys_h - 4)
+        };
+
+        let _ = self.state.visuals.sync_size_and_glass(
+            &self.state.compositor,
+            self.hwnd,
+            &self.state.painter,
+            phys_w,
+            phys_h,
+            GlassStyle {
+                radius_px: radius * scale,
+                enabled: glass_on,
+                blur_sigma,
+            },
+        );
+        if let Some(surface) = self.state.visuals.surface.borrow().clone() {
+            let _ = self.state.painter.repaint(&surface, scale, |rt| {
+                let (Some(bg_b), Some(txt_b)) = (solid(rt, palette.popup_bg), solid(rt, palette.text)) else {
+                    return;
+                };
+                // SAFETY: Vẽ nền bo góc 4 px và nhãn tooltip trong `BeginDraw`.
+                unsafe {
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: lw,
+                                bottom: lh,
+                            },
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &bg_b,
+                    );
+                    if let Ok(layout) =
+                        self.state.text.layout(label, &self.state.text.tip_fmt, lw - 20.0, lh, false)
+                    {
+                        rt.DrawTextLayout(
+                            Vector2 { x: 10.0, y: 0.0 },
+                            &layout,
+                            &txt_b,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        );
+                    }
+                }
+            });
+        }
+        // SAFETY: Không kích hoạt focus khi hiện tooltip.
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                phys_w,
+                phys_h,
+                SWP_NOACTIVATE,
+            );
+            apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: Ẩn tooltip.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+impl Drop for Tooltip {
+    fn drop(&mut self) {
+        self.state.visuals.close();
+        // SAFETY: Huỷ tooltip khi thoát.
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe extern "system" fn tip_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: `GWLP_USERDATA` chứa `Rc<TipState>`.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TipState;
+    if ptr.is_null() {
+        // SAFETY: Chưa gắn state.
+        return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+    }
+    if msg == WM_NCDESTROY {
+        // SAFETY: Thu hồi đúng một lần.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Rc::from_raw(ptr));
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+    }
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        // SAFETY: Chuyển tiếp mặc định.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}

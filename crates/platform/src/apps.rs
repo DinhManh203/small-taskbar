@@ -1,0 +1,373 @@
+//! Liệt kê cửa sổ đang mở theo sự kiện (`SetWinEventHook`), lọc theo chuẩn taskbar,
+//! thao tác cửa sổ, mở Start và kiểm tra chế độ toàn màn hình.
+
+use std::cell::Cell;
+use std::mem::size_of;
+
+use taskbar_core::data::WindowEntry;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_D,
+    VK_LWIN,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE,
+    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW,
+    GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, OBJID_WINDOW, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, HSTRING, PWSTR, w};
+
+use crate::display::MonitorRect;
+use crate::icons::IconCache;
+
+pub const WM_APP_APPS_CHANGED: u32 = WM_APP + 2;
+
+thread_local! {
+    static TARGET_HWND: Cell<isize> = const { Cell::new(0) };
+}
+
+pub struct AppWatcher {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl AppWatcher {
+    /// Cài hook theo sự kiện (không polling!) và gửi `WM_APP_APPS_CHANGED` về `notify_hwnd`.
+    pub fn start(notify_hwnd: HWND) -> Self {
+        TARGET_HWND.set(notify_hwnd.0 as isize);
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        ];
+        let mut hooks = Vec::with_capacity(ranges.len());
+        for (min, max) in ranges {
+            // SAFETY: Hook `WINEVENT_OUTOFCONTEXT` chạy trên luồng UI có message loop; gỡ trong `Drop`.
+            let h = unsafe {
+                SetWinEventHook(
+                    min,
+                    max,
+                    None,
+                    Some(win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !h.0.is_null() {
+                hooks.push(h);
+            }
+        }
+        Self { hooks }
+    }
+}
+
+impl Drop for AppWatcher {
+    fn drop(&mut self) {
+        TARGET_HWND.set(0);
+        for h in self.hooks.drain(..) {
+            // SAFETY: Gỡ đúng handle do `SetWinEventHook` tạo ra.
+            unsafe {
+                let _ = UnhookWinEvent(h);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 {
+        return;
+    }
+    let target = TARGET_HWND.get();
+    if target != 0 {
+        // SAFETY: `PostMessageW` không chặn hook; cửa sổ đóng thì Windows bỏ qua.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                WM_APP_APPS_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+pub fn enumerate(icons: &mut IconCache, own_hwnds: &[isize]) -> Vec<WindowEntry> {
+    struct Ctx<'a> {
+        own: &'a [isize],
+        shell: HWND,
+        fg: HWND,
+        list: Vec<(HWND, bool)>,
+    }
+
+    unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` trỏ tới `Ctx` sống trên stack của `enumerate`.
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx<'_>) };
+        let id = hwnd.0 as isize;
+        if ctx.own.contains(&id) || hwnd == ctx.shell {
+            return BOOL(1);
+        }
+        if is_taskbar_window(hwnd) {
+            ctx.list.push((hwnd, hwnd == ctx.fg));
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: `GetShellWindow` và `GetForegroundWindow` luôn an toàn trên luồng UI.
+    let (shell, fg) = unsafe { (GetShellWindow(), GetForegroundWindow()) };
+    let mut ctx = Ctx {
+        own: own_hwnds,
+        shell,
+        fg,
+        list: Vec::new(),
+    };
+
+    // SAFETY: `EnumWindows` duyệt đồng bộ và không giữ con trỏ `ctx`.
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM((&raw mut ctx) as isize));
+    }
+
+    let mut live_ids = Vec::with_capacity(ctx.list.len());
+    let mut out = Vec::with_capacity(ctx.list.len());
+    for (hwnd, active) in ctx.list {
+        let title = window_title(hwnd);
+        if title.is_empty() {
+            continue;
+        }
+        let exe_path = process_exe_path(hwnd).unwrap_or_default();
+        let icon = icons.get(hwnd, &exe_path);
+        // SAFETY: `hwnd` vừa lấy từ lượt duyệt cửa sổ hiện tại.
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        live_ids.push(hwnd.0 as isize);
+        out.push(WindowEntry {
+            hwnd: hwnd.0 as isize,
+            title,
+            exe: exe_path,
+            icon,
+            active,
+            minimized,
+        });
+    }
+    icons.prune(&live_ids);
+    out
+}
+
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    // SAFETY: Chỉ đọc thuộc tính cửa sổ từ handle hiện tại.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+            return false;
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && (ex_style & WS_EX_APPWINDOW.0 == 0) {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class) as usize;
+        let name = String::from_utf16_lossy(&class[..n]);
+        !matches!(
+            name.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        )
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    // SAFETY: Đọc tiêu đề vào bộ đệm có kích thước khớp độ dài trả về.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..n]).trim().to_string()
+    }
+}
+
+fn process_exe_path(hwnd: HWND) -> Option<String> {
+    let mut pid = 0u32;
+    // SAFETY: `pid` nằm trên stack; handle tiến trình luôn được đóng.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let proc_h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Kiểm tra cửa sổ foreground có phủ kín màn hình chính (game / video F11) để tự tắt kính mờ.
+pub fn is_foreground_fullscreen(mon: MonitorRect, own_hwnds: &[isize]) -> bool {
+    // SAFETY: Truy vấn khung cửa sổ foreground hiện tại.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || own_hwnds.contains(&(fg.0 as isize)) || fg == GetShellWindow() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, &mut class) as usize;
+        let cls = String::from_utf16_lossy(&class[..n]);
+        if matches!(cls.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        r.left <= mon.x && r.top <= mon.y && r.right >= mon.x + mon.w && r.bottom >= mon.y + mon.h
+    }
+}
+
+pub fn activate_or_toggle(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Kiểm tra tồn tại và đổi trạng thái / focus theo hành vi chuẩn của taskbar.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        } else if GetForegroundWindow() == hwnd {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        } else {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn toggle_min_max(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Thu nhỏ nếu đang hiện, khôi phục nếu đang thu nhỏ.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        } else {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+    }
+}
+
+pub fn maximize(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Phóng to hoặc khôi phục cửa sổ đích.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        let _ = ShowWindow(hwnd, cmd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+pub fn close_window(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    // SAFETY: Gửi `WM_CLOSE` không chặn.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn launch_new_instance(raw_hwnd: isize) {
+    let hwnd = HWND(raw_hwnd as *mut _);
+    let Some(exe) = process_exe_path(hwnd) else {
+        return;
+    };
+    let path = HSTRING::from(exe);
+    // SAFETY: Khởi chạy file exe lấy từ tiến trình cửa sổ đích.
+    unsafe {
+        let _ = ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL);
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                ..Default::default()
+            },
+        },
+    }
+}
+
+pub fn open_start() {
+    let inputs = [key_input(VK_LWIN, false), key_input(VK_LWIN, true)];
+    // SAFETY: Gửi cặp nhấn/nhả `VK_LWIN` chuẩn qua `SendInput`.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn show_desktop() {
+    let inputs = [
+        key_input(VK_LWIN, false),
+        key_input(VK_D, false),
+        key_input(VK_D, true),
+        key_input(VK_LWIN, true),
+    ];
+    // SAFETY: Gửi tổ hợp `Win+D` chuẩn qua `SendInput`.
+    unsafe {
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+    }
+}

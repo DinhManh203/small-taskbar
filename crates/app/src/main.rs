@@ -1,0 +1,543 @@
+//! Điểm khởi chạy đầy đủ (Mốc 1 → Mốc 6):
+//! - Thanh nổi toàn chiều ngang, bo góc 4 px, không viền, theme Translucent (`HostBackdropBrush`).
+//! - AppBar chừa vùng làm việc, liệt kê app thật + icon thật theo sự kiện, chỉ báo lò xo GPU.
+//! - Status area (Mạng, Âm lượng ±2% bằng con lăn, Pin, Ngày & Đồng hồ `tnum`), Tooltip, Menu chuột phải.
+//! - Ẩn taskbar Windows an toàn kèm `guard.state`, tiến trình canh chừng `--guard <pid>` và lệnh `--restore`.
+//! - Cấu hình nóng `%APPDATA%\TaskbarUI\config.toml`.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use taskbar_core::data::MenuAction;
+use taskbar_core::layout::HitTarget;
+use taskbar_core::start::{StartAction, StartApp};
+use taskbar_core::state::{Action, AppState, Update};
+use taskbar_platform::appbar::{AppBar, Band};
+use taskbar_platform::apps::{self, AppWatcher};
+use taskbar_platform::display::MonitorRect;
+use taskbar_platform::hotkeys::{self, Hotkeys};
+use taskbar_platform::icons::IconCache;
+use taskbar_platform::taskbar::{self, TaskbarHider};
+use taskbar_platform::{clock, config_file, start_apps, status, wallpaper};
+use taskbar_ui::{BarEvent, BarView, BarWindow, Placement};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+const WM_APP_START_APPS_READY: u32 = WM_APP + 6;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--guard") {
+        let pid = args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        std::process::exit(taskbar::run_guard(pid));
+    }
+    if args.iter().any(|a| a == "--restore") {
+        taskbar::restore_now();
+        return;
+    }
+
+    if let Err(err) = start() {
+        taskbar::restore_now();
+        eprintln!("TaskbarUI lỗi khởi chạy: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn to_placement(m: MonitorRect, band: Option<Band>) -> Placement {
+    Placement {
+        mon_x: m.x,
+        mon_y: m.y,
+        mon_w: m.w,
+        mon_h: m.h,
+        scale: m.scale,
+        band: band.map(|b| (b.top, b.bottom)),
+    }
+}
+
+fn to_view(st: &AppState) -> BarView {
+    BarView {
+        config: st.config.clone(),
+        palette: st.palette,
+        glass_active: st.glass_active,
+        fullscreen: st.fullscreen,
+        time: st.time_text.clone(),
+        date: st.date_text.clone(),
+        apps: st.apps.clone(),
+        status: st.status,
+        hover: st.hover,
+    }
+}
+
+fn start() -> windows::core::Result<()> {
+    taskbar_platform::display::enable_dpi_aware();
+    let monitor = taskbar_platform::display::primary_monitor();
+    let now = clock::now();
+    let config = config_file::load_or_create();
+    let glass_ok = taskbar_ui::glass::is_supported();
+    let first_delay = now.ms_until_next_tick(config.show_seconds);
+
+    let state = Rc::new(RefCell::new(AppState::new(config, now, glass_ok)));
+    let icons = Rc::new(RefCell::new(IconCache::default()));
+    let window_slot: Rc<RefCell<Option<Rc<BarWindow>>>> = Rc::new(RefCell::new(None));
+    let appbar_slot: Rc<RefCell<Option<Rc<RefCell<AppBar>>>>> = Rc::new(RefCell::new(None));
+    let hider_slot: Rc<RefCell<Option<Rc<RefCell<TaskbarHider>>>>> = Rc::new(RefCell::new(None));
+    let hotkeys_slot: Rc<RefCell<Option<Rc<Hotkeys>>>> = Rc::new(RefCell::new(None));
+    let own_hwnd = Rc::new(Cell::new(0isize));
+    let current_placement = Rc::new(Cell::new(to_placement(monitor, None)));
+    let syncing = Rc::new(Cell::new(false));
+
+    let repaint_bar = {
+        let state = Rc::clone(&state);
+        let window_slot = Rc::clone(&window_slot);
+        let current_placement = Rc::clone(&current_placement);
+        Rc::new(move || {
+            if let Some(win) = window_slot.borrow().as_ref() {
+                let view = to_view(&state.borrow());
+                let _ = win.update(current_placement.get(), view);
+            }
+        })
+    };
+
+    let sync_appbar = {
+        let state = Rc::clone(&state);
+        let window_slot = Rc::clone(&window_slot);
+        let appbar_slot = Rc::clone(&appbar_slot);
+        let current_placement = Rc::clone(&current_placement);
+        let syncing = Rc::clone(&syncing);
+        Rc::new(move |reregister: bool| {
+            if syncing.replace(true) {
+                return;
+            }
+            let monitor = taskbar_platform::display::primary_monitor();
+            let (edge, reserve_space, reserved_px) = {
+                let cfg = &state.borrow().config;
+                (cfg.edge, cfg.reserve_space, cfg.reserved_height_px(monitor.scale))
+            };
+            let band = if reserve_space {
+                appbar_slot.borrow().as_ref().and_then(|ab| {
+                    let mut ab = ab.borrow_mut();
+                    if reregister {
+                        ab.reregister(monitor, edge, reserved_px)
+                    } else {
+                        ab.reserve(monitor, edge, reserved_px)
+                    }
+                })
+            } else {
+                if let Some(ab) = appbar_slot.borrow().as_ref() {
+                    ab.borrow_mut().release();
+                }
+                None
+            };
+            let next = to_placement(monitor, band);
+            if current_placement.get() != next {
+                current_placement.set(next);
+                if let Some(win) = window_slot.borrow().as_ref() {
+                    let view = to_view(&state.borrow());
+                    let _ = win.update(next, view);
+                }
+            }
+            syncing.set(false);
+        })
+    };
+
+    let refresh_apps = {
+        let state = Rc::clone(&state);
+        let icons = Rc::clone(&icons);
+        let own_hwnd = Rc::clone(&own_hwnd);
+        let repaint_bar = Rc::clone(&repaint_bar);
+        Rc::new(move || {
+            let own = [own_hwnd.get()];
+            let list = apps::enumerate(&mut icons.borrow_mut(), &own);
+            let mon = taskbar_platform::display::primary_monitor();
+            let fs = apps::is_foreground_fullscreen(mon, &own);
+            let glass_ok = taskbar_ui::glass::is_supported();
+            let mut need_repaint = false;
+            {
+                let mut st = state.borrow_mut();
+                need_repaint |= st.on(Action::SetApps(list), glass_ok).repaint;
+                need_repaint |= st.on(Action::SetFullscreen(fs), glass_ok).repaint;
+            }
+            if need_repaint {
+                repaint_bar();
+            }
+        })
+    };
+
+    let apply_update = {
+        let state = Rc::clone(&state);
+        let hider_slot = Rc::clone(&hider_slot);
+        let hotkeys_slot = Rc::clone(&hotkeys_slot);
+        let sync_appbar = Rc::clone(&sync_appbar);
+        let repaint_bar = Rc::clone(&repaint_bar);
+        let window_slot = Rc::clone(&window_slot);
+        let appbar_slot = Rc::clone(&appbar_slot);
+        Rc::new(move |upd: Update| {
+            if upd.exit {
+                if let Some(ab) = appbar_slot.borrow().as_ref() {
+                    ab.borrow_mut().release();
+                }
+                if let Some(h) = hider_slot.borrow().as_ref() {
+                    h.borrow_mut().restore();
+                }
+                if let Some(win) = window_slot.borrow().as_ref() {
+                    win.close();
+                }
+                return;
+            }
+            if upd.save_config {
+                let _ = config_file::save(&state.borrow().config);
+            }
+            if upd.sync_taskbar {
+                let (hide, hk_on, custom_start) = {
+                    let c = &state.borrow().config;
+                    (c.hide_windows_taskbar, c.enable_hotkeys, c.custom_start_menu)
+                };
+                if let Some(h) = hider_slot.borrow().as_ref() {
+                    h.borrow_mut().set_hidden(hide);
+                }
+                if let Some(hk) = hotkeys_slot.borrow().as_ref() {
+                    hk.set_enabled(hide && hk_on);
+                    hk.set_start_key(custom_start);
+                }
+            }
+            if upd.sync_appbar {
+                sync_appbar(false);
+            }
+            if upd.repaint || upd.relayout || upd.sync_glass {
+                repaint_bar();
+            }
+        })
+    };
+
+    let st_cb = Rc::clone(&state);
+    let win_cb = Rc::clone(&window_slot);
+    let ab_cb = Rc::clone(&appbar_slot);
+    let hider_cb = Rc::clone(&hider_slot);
+    let sync_cb = Rc::clone(&sync_appbar);
+    let repaint_cb = Rc::clone(&repaint_bar);
+    let apply_cb = Rc::clone(&apply_update);
+    let initial_view = to_view(&state.borrow());
+
+    let bar = Rc::new(BarWindow::new(current_placement.get(), initial_view, move |event| {
+        let glass_ok = taskbar_ui::glass::is_supported();
+        match event {
+            BarEvent::Tick => {
+                let now = clock::now();
+                let (next_ms, upd) = {
+                    let mut st = st_cb.borrow_mut();
+                    let next = now.ms_until_next_tick(st.config.show_seconds);
+                    (next, st.on(Action::Tick(now), glass_ok))
+                };
+                if upd.repaint {
+                    repaint_cb();
+                }
+                Some(next_ms)
+            }
+            BarEvent::StatusPoll => {
+                let snap = status::snapshot();
+                let upd = {
+                    let mut st = st_cb.borrow_mut();
+                    let mut u = st.on(Action::SetStatus(snap), glass_ok);
+                    let u2 = st.on(Action::SetGlassAvailable(glass_ok), glass_ok);
+                    u.repaint |= u2.repaint;
+                    u.sync_glass |= u2.sync_glass;
+                    u
+                };
+                if upd.repaint || upd.sync_glass {
+                    repaint_cb();
+                }
+                None
+            }
+            BarEvent::DisplayChanged => {
+                sync_cb(false);
+                None
+            }
+            BarEvent::Hover(target) => {
+                let upd = st_cb.borrow_mut().on(Action::Hover(target), glass_ok);
+                if upd.repaint {
+                    repaint_cb();
+                }
+                None
+            }
+            BarEvent::Click(target) => {
+                match target {
+                    HitTarget::Start => {
+                        if st_cb.borrow().config.custom_start_menu {
+                            if let Some(win) = win_cb.borrow().as_ref() {
+                                win.toggle_start();
+                            }
+                        } else {
+                            apps::open_start();
+                        }
+                    }
+                    HitTarget::App(i) => {
+                        let hwnd = st_cb.borrow().apps.get(i).map(|a| a.hwnd);
+                        if let Some(h) = hwnd {
+                            apps::activate_or_toggle(h);
+                        }
+                    }
+                    HitTarget::Audio => {
+                        let snap = taskbar_core::data::StatusSnapshot {
+                            audio: status::toggle_mute(),
+                            ..st_cb.borrow().status
+                        };
+                        if st_cb.borrow_mut().on(Action::SetStatus(snap), glass_ok).repaint {
+                            repaint_cb();
+                        }
+                    }
+                    HitTarget::Menu => {
+                        let items = st_cb.borrow().bar_menu();
+                        let mon = taskbar_platform::display::primary_monitor();
+                        if let Some(win) = win_cb.borrow().as_ref() {
+                            win.show_menu(items, mon.x + mon.w - 240, mon.y);
+                        }
+                    }
+                    HitTarget::ShowDesktop => apps::show_desktop(),
+                    HitTarget::Empty => {}
+                }
+                None
+            }
+            BarEvent::MiddleClick(HitTarget::App(i)) => {
+                let hwnd = st_cb.borrow().apps.get(i).map(|a| a.hwnd);
+                if let Some(h) = hwnd {
+                    apps::close_window(h);
+                }
+                None
+            }
+            BarEvent::MiddleClick(_) => None,
+            BarEvent::RightClick {
+                target,
+                screen_x,
+                screen_y,
+            } => {
+                let items = match target {
+                    HitTarget::App(i) => st_cb
+                        .borrow()
+                        .apps
+                        .get(i)
+                        .map(|a| st_cb.borrow().app_menu(a.hwnd, a.minimized))
+                        .unwrap_or_else(|| st_cb.borrow().bar_menu()),
+                    _ => st_cb.borrow().bar_menu(),
+                };
+                if let Some(win) = win_cb.borrow().as_ref() {
+                    win.show_menu(items, screen_x, screen_y);
+                }
+                None
+            }
+            BarEvent::WheelAudio(steps) => {
+                let snap = taskbar_core::data::StatusSnapshot {
+                    audio: status::step_volume(steps),
+                    ..st_cb.borrow().status
+                };
+                if st_cb.borrow_mut().on(Action::SetStatus(snap), glass_ok).repaint {
+                    repaint_cb();
+                }
+                None
+            }
+            BarEvent::MenuPick(cmd) => {
+                match cmd {
+                    MenuAction::AppToggleMinMax(h) => apps::toggle_min_max(h),
+                    MenuAction::AppMaximize(h) => apps::maximize(h),
+                    MenuAction::AppNewInstance(h) => apps::launch_new_instance(h),
+                    MenuAction::AppClose(h) => apps::close_window(h),
+                    MenuAction::OpenConfig => config_file::open_in_editor(),
+                    MenuAction::ReloadConfig => {
+                        let cfg = config_file::load_or_create();
+                        let upd = st_cb.borrow_mut().on(Action::ApplyConfig(cfg), glass_ok);
+                        let tint = wallpaper::primary_wallpaper_tint();
+                        let _ = st_cb.borrow_mut().on(Action::SetWallpaperTint(tint), glass_ok);
+                        apply_cb(upd);
+                    }
+                    other => {
+                        let upd = st_cb.borrow_mut().on(Action::MenuCommand(other), glass_ok);
+                        apply_cb(upd);
+                    }
+                }
+                None
+            }
+            BarEvent::RehideTaskbar => {
+                if st_cb.borrow().config.hide_windows_taskbar
+                    && let Some(h) = hider_cb.borrow().as_ref()
+                    && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
+                    && let Some(win) = win_cb.borrow().as_ref()
+                {
+                    win.schedule_rehide(wait_ms);
+                }
+                None
+            }
+            BarEvent::Closing => {
+                if let Some(ab) = ab_cb.borrow().as_ref() {
+                    ab.borrow_mut().release();
+                }
+                if let Some(h) = hider_cb.borrow().as_ref() {
+                    h.borrow_mut().restore();
+                }
+                None
+            }
+        }
+    })?);
+
+    own_hwnd.set(bar.hwnd().0 as isize);
+    *window_slot.borrow_mut() = Some(Rc::clone(&bar));
+
+    // Gắn Start Menu riêng (bo góc 4 px, không viền, Translucent) và quét app ở luồng nền.
+    bar.attach_start(start_apps::username(), |action, path| match action {
+        StartAction::Launch(_) => {
+            if let Some(p) = path {
+                start_apps::launch(&p);
+            }
+        }
+        StartAction::OpenSettings => start_apps::open_windows_settings(),
+        StartAction::Lock => start_apps::lock_pc(),
+        StartAction::Power(kind) => start_apps::run_power(kind),
+        StartAction::Close => {}
+    });
+    let scanned_apps: Arc<Mutex<Option<Vec<StartApp>>>> = Arc::new(Mutex::new(None));
+    {
+        let dest = Arc::clone(&scanned_apps);
+        let notify = bar.hwnd().0 as isize;
+        std::thread::spawn(move || {
+            let list = start_apps::scan_start_apps();
+            if let Ok(mut g) = dest.lock() {
+                *g = Some(list);
+            }
+            // SAFETY: Báo về luồng UI bằng `PostMessageW` sau khi quét xong.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(windows::Win32::Foundation::HWND(notify as *mut _)),
+                    WM_APP_START_APPS_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    // Khởi tạo AppBar, Watcher cửa sổ, Phím tắt và Bộ ẩn taskbar an toàn (kèm guard).
+    let appbar = Rc::new(RefCell::new(AppBar::new(bar.hwnd())));
+    let created_msg = appbar.borrow().taskbar_created_msg();
+    *appbar_slot.borrow_mut() = Some(Rc::clone(&appbar));
+
+    let watcher = AppWatcher::start(bar.hwnd());
+    let hotkeys = Rc::new(Hotkeys::start(bar.hwnd()));
+    *hotkeys_slot.borrow_mut() = Some(Rc::clone(&hotkeys));
+
+    let hider = Rc::new(RefCell::new(TaskbarHider::new(bar.hwnd())));
+    *hider_slot.borrow_mut() = Some(Rc::clone(&hider));
+
+    let raw_sync = Rc::clone(&sync_appbar);
+    let raw_apps = Rc::clone(&refresh_apps);
+    let raw_state = Rc::clone(&state);
+    let raw_repaint = Rc::clone(&repaint_bar);
+    let raw_hider = Rc::clone(&hider_slot);
+    let raw_win = Rc::clone(&window_slot);
+    let raw_scanned = Arc::clone(&scanned_apps);
+    bar.set_raw_handler(move |msg, wp, lp| {
+        if AppBar::is_pos_changed(msg, wp) {
+            raw_sync(false);
+            true
+        } else if let Some(fs) = AppBar::fullscreen_event(msg, wp, lp) {
+            let glass_ok = taskbar_ui::glass::is_supported();
+            if raw_state.borrow_mut().on(Action::SetFullscreen(fs), glass_ok).repaint {
+                raw_repaint();
+            }
+            true
+        } else if created_msg != 0 && msg == created_msg {
+            if raw_state.borrow().config.hide_windows_taskbar
+                && let Some(h) = raw_hider.borrow().as_ref()
+            {
+                h.borrow_mut().set_hidden(false);
+                h.borrow_mut().set_hidden(true);
+            }
+            raw_sync(true);
+            true
+        } else if msg == taskbar::WM_APP_TRAY_SHOWN {
+            if raw_state.borrow().config.hide_windows_taskbar
+                && let Some(h) = raw_hider.borrow().as_ref()
+                && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
+                && let Some(win) = raw_win.borrow().as_ref()
+            {
+                win.schedule_rehide(wait_ms);
+            }
+            true
+        } else if msg == apps::WM_APP_APPS_CHANGED {
+            // Windows 11 có thể tự hiện lại `Shell_TrayWnd` khi mở Start menu.
+            if raw_state.borrow().config.hide_windows_taskbar
+                && let Some(h) = raw_hider.borrow().as_ref()
+                && let Some(wait_ms) = h.borrow_mut().ensure_hidden()
+                && let Some(win) = raw_win.borrow().as_ref()
+            {
+                win.schedule_rehide(wait_ms);
+            }
+            raw_apps();
+            true
+        } else if msg == hotkeys::WM_APP_START_KEY {
+            if raw_state.borrow().config.custom_start_menu
+                && let Some(win) = raw_win.borrow().as_ref()
+            {
+                win.toggle_start();
+            }
+            true
+        } else if msg == WM_APP_START_APPS_READY {
+            let ready = raw_scanned.lock().ok().and_then(|mut g| g.take());
+            if let Some(list) = ready
+                && let Some(win) = raw_win.borrow().as_ref()
+            {
+                win.set_start_apps(list);
+            }
+            true
+        } else if msg == hotkeys::WM_APP_HOTKEY {
+            let idx = wp.saturating_sub(1);
+            let hwnd = raw_state.borrow().apps.get(idx).map(|a| a.hwnd);
+            if let Some(h) = hwnd {
+                apps::activate_or_toggle(h);
+            }
+            true
+        } else {
+            false
+        }
+    });
+
+    // Nạp màu hình nền, trạng thái hệ thống và danh sách cửa sổ lần đầu.
+    {
+        let tint = wallpaper::primary_wallpaper_tint();
+        let snap = status::snapshot();
+        let mut st = state.borrow_mut();
+        let _ = st.on(Action::SetWallpaperTint(tint), glass_ok);
+        let _ = st.on(Action::SetStatus(snap), glass_ok);
+    }
+
+    let (hide_tb, hk_on, custom_start) = {
+        let c = &state.borrow().config;
+        (c.hide_windows_taskbar, c.enable_hotkeys, c.custom_start_menu)
+    };
+    if hide_tb {
+        hider.borrow_mut().set_hidden(true);
+    }
+    hotkeys.set_enabled(hide_tb && hk_on);
+    hotkeys.set_start_key(custom_start);
+
+    sync_appbar(false);
+    refresh_apps();
+    repaint_bar();
+    bar.schedule_tick(first_delay);
+
+    taskbar_ui::run();
+
+    // Đảm bảo luôn gỡ AppBar, trả lại taskbar Windows và phá vòng tham chiếu `Rc`.
+    appbar.borrow_mut().release();
+    hider.borrow_mut().restore();
+    drop(watcher);
+    hotkeys_slot.borrow_mut().take();
+    drop(hotkeys);
+    hider_slot.borrow_mut().take();
+    appbar_slot.borrow_mut().take();
+    window_slot.borrow_mut().take();
+    drop(hider);
+    drop(appbar);
+    drop(bar);
+    Ok(())
+}

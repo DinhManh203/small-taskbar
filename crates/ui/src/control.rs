@@ -1,5 +1,5 @@
-//! Hai bảng bật lên ở góc phải, theo bố cục Windows 11 nhưng gọn hơn:
-//! điều khiển nhanh (ô Wi-Fi/Bluetooth/..., độ sáng, âm lượng) và lịch tháng.
+//! Các bảng bật lên ở góc phải, theo bố cục Windows 11 nhưng gọn hơn: điều khiển nhanh
+//! (ô Wi-Fi/Bluetooth/..., độ sáng, âm lượng), lịch tháng và lưới icon ứng dụng chạy nền.
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use taskbar_core::clock::LocalTime;
 use taskbar_core::color::{Color, Palette};
-use taskbar_core::data::{QuickStatus, RadioKind, RadioStatus, StatusSnapshot};
-use windows::Foundation::Numerics::{Vector2, Vector3};
+use taskbar_core::data::{QuickStatus, RadioKind, RadioStatus, StatusSnapshot, TrayIcon, TrayMouse};
+use taskbar_core::layout::TRAY_ICON;
+use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
@@ -28,23 +29,28 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOZORDER,
-    SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
-    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    KillTimer, PostMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
+    WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_APP, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::glass::{self, GlassBrush};
 use crate::{glyph, icons};
-use crate::painter::WarpPainter;
-use crate::spring;
+use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
+use crate::painter::{WarpPainter, draw_pic};
+use crate::popup::Tooltip;
 use crate::text::TextEngine;
 
 const CC_CLASS: PCWSTR = w!("TaskbarUiControlCenter");
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Tự gửi khi bảng vừa ẩn, để báo ra ngoài sau khi mọi lời gọi đang dở đã xong.
+const WM_APP_CLOSED: u32 = WM_APP + 1;
+const TIMER_TIP: usize = 1;
+const TIP_DELAY_MS: u32 = 420;
 
 const CC_W: f32 = 304.0;
 const PAD: f32 = 20.0;
@@ -64,11 +70,17 @@ const CAL_HEAD_H: f32 = 72.0;
 const CAL_DAYS_H: f32 = 26.0;
 const CAL_ROW_H: f32 = 32.0;
 
+const TRAY_COLS: usize = 5;
+const TRAY_CELL: f32 = 40.0;
+const TRAY_PAD: f32 = 4.0;
+
 /// Bảng đang hiện trong cửa sổ.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Quick,
     Calendar,
+    /// Icon ứng dụng chạy nền không ghim trên thanh.
+    Tray,
 }
 
 struct Tile {
@@ -117,6 +129,10 @@ pub enum ControlAction {
     /// Mở một trang `ms-settings:`.
     OpenSettings(&'static str),
     OpenBarMenu,
+    /// Bấm icon khay `id`; `rect` là khung của icon trên màn hình.
+    Tray { id: u32, button: TrayMouse, rect: (i32, i32, i32, i32) },
+    /// Bảng vừa đóng.
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +151,7 @@ enum CcHit {
     SoundPage,
     BarMenu,
     Settings,
+    Tray(usize),
     None,
 }
 
@@ -155,10 +172,15 @@ struct CcInner {
     style: Cell<Option<ControlStyle>>,
     visible: Cell<bool>,
     above: Cell<bool>,
-    phys_h: Cell<i32>,
+    phys_size: Cell<(i32, i32)>,
+    mon: Cell<(i32, i32, i32, i32)>,
+    tray: RefCell<Vec<TrayIcon>>,
+    tooltip: Option<Tooltip>,
     panel: Cell<Panel>,
     dragging: Cell<Option<Slider>>,
     hovered: Cell<CcHit>,
+    glow: Glow<CcHit>,
+    lap: Lap,
     tracking: Cell<bool>,
     last_dismissed: Cell<Option<Instant>>,
     on_action: Rc<dyn Fn(ControlAction)>,
@@ -211,6 +233,7 @@ impl ControlWindow {
         kids.InsertAtTop(&glass_visual)?;
         kids.InsertAtTop(&content_visual)?;
 
+        let tooltip = Tooltip::new(comp, Rc::clone(&painter), Rc::clone(&text)).ok();
         let inner = Rc::new(CcInner {
             hwnd,
             compositor: comp.clone(),
@@ -228,10 +251,15 @@ impl ControlWindow {
             style: Cell::new(None),
             visible: Cell::new(false),
             above: Cell::new(false),
-            phys_h: Cell::new(0),
+            phys_size: Cell::new((0, 0)),
+            mon: Cell::default(),
+            tray: RefCell::default(),
+            tooltip,
             panel: Cell::new(Panel::Quick),
             dragging: Cell::new(None),
             hovered: Cell::new(CcHit::None),
+            glow: Glow::default(),
+            lap: Lap::default(),
             tracking: Cell::new(false),
             last_dismissed: Cell::new(None),
             on_action: Rc::new(on_action),
@@ -246,8 +274,21 @@ impl ControlWindow {
         self.inner.visible.get()
     }
 
+    pub fn is_open(&self, panel: Panel) -> bool {
+        self.is_visible() && self.inner.panel.get() == panel
+    }
+
     pub fn hide(&self) {
         self.inner.hide(false);
+    }
+
+    /// Đặt icon cho bảng khay; bảng đang mở mà hết icon thì tự đóng.
+    pub fn set_tray(&self, icons: Vec<TrayIcon>) {
+        let empty = icons.is_empty();
+        *self.inner.tray.borrow_mut() = icons;
+        if empty && self.is_open(Panel::Tray) {
+            self.hide();
+        }
     }
 
     pub fn refresh(&self, style: ControlStyle) {
@@ -255,10 +296,8 @@ impl ControlWindow {
             return;
         }
         self.inner.style.set(Some(style));
-        let scale = style.scale.max(0.5);
-        let phys_w = (CC_W * scale).round().max(1.0) as i32;
-        let phys_h = (self.inner.panel_height(&style) * scale).round().max(1.0) as i32;
-        let resized = self.inner.phys_h.get() != phys_h;
+        let (phys_w, phys_h) = self.inner.panel_px(&style);
+        let resized = self.inner.phys_size.get() != (phys_w, phys_h);
         if resized {
             self.inner.keep_bottom_edge(phys_w, phys_h, &style);
         }
@@ -266,11 +305,12 @@ impl ControlWindow {
         self.inner.paint();
     }
 
-    /// Mở `panel`; đang mở đúng bảng đó thì đóng, đang mở bảng kia thì chuyển sang.
+    /// Mở `panel`; đang mở đúng bảng đó thì đóng, đang mở bảng kia thì chuyển sang. `anchor_x` là mép
+    /// phải của bảng, riêng bảng khay là tâm.
     pub fn toggle(
         &self,
         panel: Panel,
-        anchor_right: i32,
+        anchor_x: i32,
         anchor_y: i32,
         above: bool,
         mon: (i32, i32, i32, i32),
@@ -293,9 +333,9 @@ impl ControlWindow {
             return;
         }
         let scale = style.scale.max(0.5);
-        let phys_w = (CC_W * scale).round().max(1.0) as i32;
-        let phys_h = (self.inner.panel_height(&style) * scale).round().max(1.0) as i32;
-        let x = (anchor_right - phys_w).clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
+        let (phys_w, phys_h) = self.inner.panel_px(&style);
+        let left = if panel == Panel::Tray { anchor_x - phys_w / 2 } else { anchor_x - phys_w };
+        let x = left.clamp(mon.0 + 4, (mon.0 + mon.2 - phys_w - 4).max(mon.0 + 4));
         let y = if above {
             (anchor_y - phys_h - 6).max(mon.1 + 4)
         } else {
@@ -303,7 +343,10 @@ impl ControlWindow {
         };
         self.inner.style.set(Some(style));
         self.inner.above.set(above);
+        self.inner.mon.set(mon);
         self.inner.hovered.set(CcHit::None);
+        self.inner.glow.clear();
+        self.inner.lap.finish(self.hwnd, false);
         self.inner.dragging.set(None);
         self.inner.sync_glass(phys_w, phys_h, &style, true);
         self.inner.paint();
@@ -320,30 +363,12 @@ impl ControlWindow {
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
             apply_round_region(self.hwnd, phys_w, phys_h, (style.radius * scale).round() as i32);
+            let slide = if above { 10.0 * scale } else { -10.0 * scale };
+            motion::reveal(self.hwnd, &self.inner.compositor, &self.inner.root, slide, style.smooth_motion);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetForegroundWindow(self.hwnd);
         }
         self.inner.visible.set(true);
-
-        if spring::animations_enabled() {
-            let slide_y = if above { 10.0 * scale } else { -10.0 * scale };
-            let _ = self.inner.root.SetOffset(Vector3 {
-                x: 0.0,
-                y: slide_y,
-                z: 0.0,
-            });
-            if let Ok(anim) = self.inner.compositor.CreateSpringVector3Animation() {
-                let _ = anim.SetPeriod(windows::Foundation::TimeSpan {
-                    duration: ((0.22_f64 / std::f64::consts::TAU) * 10_000_000.0).round() as i64,
-                });
-                let _ = anim.SetDampingRatio(if style.smooth_motion { 1.0 } else { 0.80 });
-                let target: windows::Foundation::IReference<Vector3> = Vector3::zero().into();
-                let _ = anim.SetFinalValue(&target);
-                let _ = self.inner.root.StartAnimation(windows::core::h!("Offset"), &anim);
-            }
-        } else {
-            let _ = self.inner.root.SetOffset(Vector3::zero());
-        }
     }
 }
 
@@ -366,14 +391,16 @@ impl CcInner {
             self.last_dismissed.set(Some(Instant::now()));
         }
         self.dragging.set(None);
-        // SAFETY: Ẩn cửa sổ Flyout.
+        self.hide_tip();
+        motion::fade_out(self.hwnd, &self.compositor, &self.root);
+        // SAFETY: Tự hẹn báo đã đóng.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
         }
     }
 
     fn sync_glass(&self, phys_w: i32, phys_h: i32, style: &ControlStyle, recreate_surface: bool) {
-        self.phys_h.set(phys_h);
+        self.phys_size.set((phys_w, phys_h));
         let sz = Vector2 {
             x: phys_w.max(1) as f32,
             y: phys_h.max(1) as f32,
@@ -444,8 +471,73 @@ impl CcInner {
         let _ = self.root.Close();
     }
 
+    fn panel_px(&self, style: &ControlStyle) -> (i32, i32) {
+        let px = |v: f32| (v * style.scale.max(0.5)).round().max(1.0) as i32;
+        (px(self.panel_width()), px(self.panel_height(style)))
+    }
+
+    fn panel_width(&self) -> f32 {
+        match self.panel.get() {
+            Panel::Quick | Panel::Calendar => CC_W,
+            Panel::Tray => self.tray.borrow().len().clamp(1, TRAY_COLS) as f32 * TRAY_CELL + TRAY_PAD * 2.0,
+        }
+    }
+
+    fn hide_tip(&self) {
+        // SAFETY: Huỷ hẹn giờ tooltip của chính cửa sổ này.
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+        }
+        if let Some(tip) = &self.tooltip {
+            tip.hide();
+        }
+    }
+
+    /// Khung ô icon khay thứ `i` trên màn hình.
+    fn tray_screen_rect(&self, i: usize) -> Option<(i32, i32, i32, i32)> {
+        let mut win = RECT::default();
+        // SAFETY: Đọc vị trí của chính cửa sổ này.
+        unsafe { GetWindowRect(self.hwnd, &mut win) }.ok()?;
+        let r = tray_cell(i);
+        let scale = self.style.get()?.scale;
+        let px = |v: f32| (v * scale).round() as i32;
+        Some((win.left + px(r.left), win.top + px(r.top), win.left + px(r.right), win.top + px(r.bottom)))
+    }
+
+    fn show_tip(&self) {
+        let (CcHit::Tray(i), Some(tip), Some(style)) = (self.hovered.get(), &self.tooltip, self.style.get()) else {
+            return;
+        };
+        let label = self.tray.borrow().get(i).map(TrayIcon::label);
+        if let (Some(label), Some((l, t, r, _))) = (label, self.tray_screen_rect(i)) {
+            tip.show(
+                &label,
+                (l + r) / 2,
+                t,
+                true,
+                self.mon.get(),
+                style.scale,
+                style.palette,
+                style.radius * 0.5,
+                style.glass_on,
+                style.blur_sigma,
+            );
+        }
+    }
+
+    fn click_tray(&self, i: usize, button: TrayMouse) {
+        self.hide_tip();
+        let id = self.tray.borrow().get(i).map(|t| t.id);
+        if let (Some(id), Some(rect)) = (id, self.tray_screen_rect(i)) {
+            (self.on_action)(ControlAction::Tray { id, button, rect });
+        }
+    }
+
     fn panel_height(&self, style: &ControlStyle) -> f32 {
         match self.panel.get() {
+            Panel::Tray => {
+                self.tray.borrow().len().div_ceil(TRAY_COLS).max(1) as f32 * TRAY_CELL + TRAY_PAD * 2.0
+            }
             Panel::Quick => footer_y(style) + FOOTER_H,
             Panel::Calendar => {
                 let days = LocalTime::days_in_month(style.now.year, style.now.month) as usize;
@@ -473,11 +565,16 @@ impl CcInner {
         let Some(style) = self.style.get() else {
             return CcHit::None;
         };
-        if self.panel.get() == Panel::Calendar {
-            return CcHit::None;
-        }
         let scale = style.scale.max(0.1);
         let (x, y) = (x_px as f32 / scale, y_px as f32 / scale);
+        match self.panel.get() {
+            Panel::Quick => {}
+            Panel::Calendar => return CcHit::None,
+            Panel::Tray => {
+                let found = (0..self.tray.borrow().len()).find(|&i| in_rect(tray_cell(i), x, y));
+                return found.map_or(CcHit::None, CcHit::Tray);
+            }
+        }
         for (i, t) in TILES.iter().enumerate() {
             let r = tile_rect(i);
             if in_rect(r, x, y) {
@@ -537,6 +634,7 @@ impl CcInner {
             CcHit::SoundPage => ControlAction::OpenSettings("ms-settings:sound"),
             CcHit::BarMenu => ControlAction::OpenBarMenu,
             CcHit::Settings => ControlAction::OpenSettings("ms-settings:"),
+            CcHit::Tray(i) => return self.click_tray(i, TrayMouse::Left),
             CcHit::Slider(_) | CcHit::None => return,
         };
         // Lệnh mở thứ khác thì đóng bảng; bật/tắt tại chỗ thì giữ nguyên.
@@ -554,7 +652,15 @@ impl CcInner {
             return;
         };
         let scale = style.scale.max(0.1);
-        let height = self.panel_height(&style);
+        let (width, height) = (self.panel_width(), self.panel_height(&style));
+        let hot = match (self.dragging.get(), self.hovered.get()) {
+            (Some(slider), _) => Some(CcHit::Slider(slider)),
+            (None, CcHit::None) => None,
+            // Hai nửa của một ô sáng cùng nhau.
+            (None, CcHit::TilePage(i)) => Some(CcHit::Tile(i)),
+            (None, hit) => Some(hit),
+        };
+        let moving = self.glow.step(hot.as_slice(), self.lap.next());
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let Some(b) = Brushes::new(rt, &style.palette) else {
                 return;
@@ -562,22 +668,35 @@ impl CcInner {
             let px = 1.0 / scale;
             // SAFETY: Mọi brush và rect hợp lệ trong phiên `BeginDraw`.
             unsafe {
-                rt.FillRoundedRectangle(&rrect(0.0, 0.0, CC_W, height, style.radius), &b.bg);
+                rt.FillRoundedRectangle(&rrect(0.0, 0.0, width, height, style.radius), &b.bg);
             }
             match self.panel.get() {
                 Panel::Quick => self.paint_quick(rt, &style, &b, px),
                 Panel::Calendar => self.paint_calendar(rt, &style, &b),
+                Panel::Tray => self.paint_tray(rt, &style, &b),
             }
             if style.show_border {
-                let edge = rrect(px * 0.5, px * 0.5, CC_W - px, height - px, style.radius);
+                let edge = rrect(px * 0.5, px * 0.5, width - px, height - px, style.radius);
                 // SAFETY: Như trên.
                 unsafe { rt.DrawRoundedRectangle(&edge, &b.border, px, None) };
             }
         });
+        self.lap.finish(self.hwnd, moving);
+    }
+
+    /// Nền sáng của nút `hit`, đậm nhạt theo tiến độ hiệu ứng.
+    fn paint_glow(&self, rt: &ID2D1RenderTarget, b: &Brushes, hit: CcHit, shape: &D2D1_ROUNDED_RECT) {
+        let level = self.glow.of(hit);
+        if level > 0.0 {
+            // SAFETY: Đổi độ đậm của brush rồi tô trong phiên `BeginDraw`.
+            unsafe {
+                b.hover.SetOpacity(level);
+                rt.FillRoundedRectangle(shape, &b.hover);
+            }
+        }
     }
 
     fn paint_quick(&self, rt: &ID2D1RenderTarget, style: &ControlStyle, b: &Brushes, px: f32) {
-        let hov = self.hovered.get();
         let rad = style.radius * 0.5;
         let t = &self.text;
         for (i, item) in TILES.iter().enumerate() {
@@ -588,9 +707,7 @@ impl CcInner {
             // SAFETY: Mọi brush và rect hợp lệ trong phiên `BeginDraw`.
             unsafe {
                 rt.FillRoundedRectangle(&shape, if on { &b.accent } else { &b.card });
-                if matches!(hov, CcHit::Tile(h) | CcHit::TilePage(h) if h == i) {
-                    rt.FillRoundedRectangle(&shape, &b.hover);
-                }
+                self.paint_glow(rt, b, CcHit::Tile(i), &shape);
                 if !on {
                     let edge = rrect(r.left + px * 0.5, r.top + px * 0.5, TILE_W - px, TILE_H - px, rad);
                     rt.DrawRoundedRectangle(&edge, &b.border, px, None);
@@ -625,15 +742,12 @@ impl CcInner {
             let cy = y + SLIDER_H * 0.5;
             if slider == Slider::Volume {
                 for (hit, x) in [(CcHit::Mute, PAD - 6.0), (CcHit::SoundPage, CC_W - PAD - 22.0)] {
-                    if hov == hit {
-                        // SAFETY: Nền hover của nút trong hàng âm lượng.
-                        unsafe { rt.FillRoundedRectangle(&rrect(x, cy - 14.0, 28.0, 28.0, rad), &b.hover) };
-                    }
+                    self.paint_glow(rt, b, hit, &rrect(x, cy - 14.0, 28.0, 28.0, rad));
                 }
                 t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (CC_W - PAD - 22.0, y, 28.0, SLIDER_H), &b.text);
             }
             t.draw(rt, icon, &t.icon_fmt, (PAD - 6.0, y, 28.0, SLIDER_H), &b.text);
-            let hot = hov == CcHit::Slider(slider) || self.dragging.get() == Some(slider);
+            let hot = self.glow.of(CcHit::Slider(slider));
             let knob = Vector2 { x: left + width * ratio, y: cy };
             let dot = |r: f32| D2D1_ELLIPSE { point: knob, radiusX: r, radiusY: r };
             let fill = if dimmed { &b.muted } else { &b.accent };
@@ -642,7 +756,7 @@ impl CcInner {
                 rt.FillRoundedRectangle(&rrect(left, cy - 2.0, width, 4.0, 2.0), &b.track);
                 rt.FillRoundedRectangle(&rrect(left, cy - 2.0, (width * ratio).max(4.0), 4.0, 2.0), fill);
                 rt.FillEllipse(&dot(8.0), &b.knob);
-                rt.FillEllipse(&dot(if hot { 5.5 } else { 4.5 }), fill);
+                rt.FillEllipse(&dot(4.5 + hot), fill);
             }
         }
 
@@ -659,10 +773,7 @@ impl CcInner {
         }
         let buttons = [(CcHit::BarMenu, glyph::MENU), (CcHit::Settings, glyph::SETTINGS)];
         for (r, (hit, icon)) in footer_buttons(style).into_iter().zip(buttons) {
-            if hov == hit {
-                // SAFETY: Nền hover của nút ở chân bảng.
-                unsafe { rt.FillRoundedRectangle(&rrect(r.left, r.top, FOOTER_BTN, FOOTER_BTN, rad), &b.hover) };
-            }
+            self.paint_glow(rt, b, hit, &rrect(r.left, r.top, FOOTER_BTN, FOOTER_BTN, rad));
             t.draw(rt, icon, &t.icon_fmt, (r.left, r.top, FOOTER_BTN, FOOTER_BTN), &b.text);
         }
     }
@@ -671,6 +782,17 @@ impl CcInner {
         let line = D2D_RECT_F { left: 0.0, top: y, right: CC_W, bottom: y + px };
         // SAFETY: Vạch chia ngang trong phiên `BeginDraw`.
         unsafe { rt.FillRectangle(&line, &b.border) };
+    }
+
+    fn paint_tray(&self, rt: &ID2D1RenderTarget, style: &ControlStyle, b: &Brushes) {
+        for (i, item) in self.tray.borrow().iter().enumerate() {
+            let r = tray_cell(i);
+            self.paint_glow(rt, b, CcHit::Tray(i), &rrect(r.left, r.top, TRAY_CELL, TRAY_CELL, style.radius * 0.5));
+            if let Some(pic) = &item.icon {
+                let inset = (TRAY_CELL - TRAY_ICON) * 0.5;
+                draw_pic(rt, pic, r.left + inset, r.top + inset, TRAY_ICON, TRAY_ICON, 1.0);
+            }
+        }
     }
 
     fn paint_calendar(&self, rt: &ID2D1RenderTarget, style: &ControlStyle, b: &Brushes) {
@@ -750,6 +872,12 @@ fn tile_rect(i: usize) -> D2D_RECT_F {
     let left = PAD + (i % COLS) as f32 * (TILE_W + TILE_GAP);
     let top = PAD + (i / COLS) as f32 * TILE_PITCH;
     D2D_RECT_F { left, top, right: left + TILE_W, bottom: top + TILE_H }
+}
+
+fn tray_cell(i: usize) -> D2D_RECT_F {
+    let left = TRAY_PAD + (i % TRAY_COLS) as f32 * TRAY_CELL;
+    let top = TRAY_PAD + (i / TRAY_COLS) as f32 * TRAY_CELL;
+    D2D_RECT_F { left, top, right: left + TRAY_CELL, bottom: top + TRAY_CELL }
 }
 
 /// Các hàng thanh trượt cùng toạ độ `y`; máy không chỉnh được độ sáng thì bỏ hàng đó.
@@ -863,6 +991,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_APP_FRAME => {
+            if st.visible.get() {
+                st.paint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_FADE_OUT => {
+            motion::finish_fade_out(hwnd);
+            LRESULT(0)
+        }
+        // Đang mờ dần để đóng thì không nhận thao tác nữa.
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(true);
             LRESULT(0)
@@ -892,12 +1032,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             let h = st.hit(x, y);
             if st.hovered.replace(h) != h {
+                st.hide_tip();
+                if matches!(h, CcHit::Tray(_)) {
+                    // SAFETY: Hẹn hiện tên ứng dụng khi con trỏ dừng trên icon.
+                    unsafe { SetTimer(Some(hwnd), TIMER_TIP, TIP_DELAY_MS, None) };
+                }
                 st.paint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_TIP => {
+            // SAFETY: Bộ hẹn chỉ dùng một lần.
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TIP);
+            }
+            st.show_tip();
+            LRESULT(0)
+        }
+        WM_APP_CLOSED => {
+            if !st.visible.get() {
+                (st.on_action)(ControlAction::Closed);
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP | WM_MBUTTONUP => {
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let CcHit::Tray(i) = st.hit(x, y) {
+                st.click_tray(i, if msg == WM_RBUTTONUP { TrayMouse::Right } else { TrayMouse::Middle });
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
+            st.hide_tip();
             if st.hovered.replace(CcHit::None) != CcHit::None {
                 st.paint();
             }

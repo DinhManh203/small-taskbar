@@ -12,4 +12,5 @@ pub mod start_apps;
 pub mod status;
 pub mod sysinfo;
 pub mod taskbar;
+pub mod tray;
 pub mod wallpaper;

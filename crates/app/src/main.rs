@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use taskbar_core::data::{MenuAction, QuickStatus, RadioKind, RadioStatus};
-use taskbar_core::layout::{APP_ICON, HitTarget};
+use taskbar_core::data::{MenuAction, QuickStatus, RadioKind, RadioStatus, TrayMouse};
+use taskbar_core::layout::{APP_ICON, HitTarget, TRAY_ICON};
 use taskbar_core::start::{StartAction, StartApp};
 use taskbar_core::state::{Action, AppState, Update};
 use taskbar_platform::appbar::{AppBar, Band};
@@ -20,6 +20,7 @@ use taskbar_platform::apps::{self, AppWatcher};
 use taskbar_platform::display::MonitorRect;
 use taskbar_platform::hotkeys::{self, Hotkeys};
 use taskbar_platform::icons::IconCache;
+use taskbar_platform::tray::{self, TrayHost};
 use taskbar_platform::taskbar::{self, TaskbarHider};
 use taskbar_platform::{clock, config_file, quick, start_apps, status, sysinfo, wallpaper};
 use taskbar_ui::{BarEvent, BarView, BarWindow, ControlAction, Panel, Placement};
@@ -46,9 +47,9 @@ fn resync_after_startup(notify: isize) {
 }
 
 type QuickSlot = Arc<Mutex<Option<QuickStatus>>>;
-/// Số điểm ảnh của icon ứng dụng trên màn hình chính.
-fn app_icon_px() -> u32 {
-    (APP_ICON * taskbar_platform::display::primary_monitor().scale).round() as u32
+/// Số điểm ảnh trên màn hình chính của icon cỡ `dip`.
+fn icon_px(dip: f32) -> u32 {
+    (dip * taskbar_platform::display::primary_monitor().scale).round() as u32
 }
 
 type AppsSlot = Arc<Mutex<Option<Vec<StartApp>>>>;
@@ -57,7 +58,7 @@ type AppsSlot = Arc<Mutex<Option<Vec<StartApp>>>>;
 fn scan_start_apps(slot: &AppsSlot, notify: isize, all: bool) {
     let slot = Arc::clone(slot);
     std::thread::spawn(move || {
-        let list = start_apps::scan_start_apps(all, app_icon_px());
+        let list = start_apps::scan_start_apps(all, icon_px(APP_ICON));
         if let Ok(mut g) = slot.lock() {
             *g = Some(list);
         }
@@ -130,6 +131,9 @@ fn to_view(st: &AppState) -> BarView {
         status: st.status,
         metrics: st.metrics,
         quick: st.quick,
+        tray: st.tray_icons(true),
+        tray_rest: st.tray_icons(false),
+        tray_open: st.tray_open,
         hover: st.hover,
     }
 }
@@ -215,7 +219,7 @@ fn start() -> windows::core::Result<()> {
         let repaint_bar = Rc::clone(&repaint_bar);
         Rc::new(move || {
             let own = [own_hwnd.get()];
-            icons.borrow_mut().set_size(app_icon_px());
+            icons.borrow_mut().set_size(icon_px(APP_ICON));
             let list = apps::enumerate(&mut icons.borrow_mut(), &own);
             let mon = taskbar_platform::display::primary_monitor();
             let fs = apps::is_foreground_fullscreen(mon, &own);
@@ -232,6 +236,29 @@ fn start() -> windows::core::Result<()> {
         })
     };
 
+    // Khay hệ thống chỉ cần khi taskbar Windows bị ẩn; lúc hiện thì nó đã có sẵn khay.
+    let tray_slot: Rc<RefCell<Option<TrayHost>>> = Rc::new(RefCell::new(None));
+    let sync_tray = {
+        let state = Rc::clone(&state);
+        let tray_slot = Rc::clone(&tray_slot);
+        let own_hwnd = Rc::clone(&own_hwnd);
+        Rc::new(move || {
+            let want = {
+                let c = &state.borrow().config;
+                c.show_tray && c.hide_windows_taskbar
+            };
+            if want == tray_slot.borrow().is_some() {
+                return;
+            }
+            let host = want.then(|| TrayHost::start(own_hwnd.get(), icon_px(TRAY_ICON))).flatten();
+            if host.is_none() {
+                let _ = state.borrow_mut().on(Action::SetTray(Vec::new()), true);
+            }
+            let old = std::mem::replace(&mut *tray_slot.borrow_mut(), host);
+            drop(old);
+        })
+    };
+
     let apply_update = {
         let state = Rc::clone(&state);
         let hider_slot = Rc::clone(&hider_slot);
@@ -240,6 +267,7 @@ fn start() -> windows::core::Result<()> {
         let repaint_bar = Rc::clone(&repaint_bar);
         let window_slot = Rc::clone(&window_slot);
         let appbar_slot = Rc::clone(&appbar_slot);
+        let sync_tray = Rc::clone(&sync_tray);
         Rc::new(move |upd: Update| {
             if upd.exit {
                 if let Some(ab) = appbar_slot.borrow().as_ref() {
@@ -268,6 +296,7 @@ fn start() -> windows::core::Result<()> {
                     hk.set_enabled(hide && hk_on);
                     hk.set_start_key(custom_start);
                 }
+                sync_tray();
             }
             if upd.sync_appbar {
                 sync_appbar(false);
@@ -292,6 +321,21 @@ fn start() -> windows::core::Result<()> {
     let scanned_cb = Arc::clone(&scanned_apps);
     let quick_cb = Arc::clone(&quick_slot);
     let hwnd_cb = Rc::clone(&own_hwnd);
+    let tray_cb = Rc::clone(&tray_slot);
+    let press_tray = {
+        let state = Rc::clone(&state);
+        let window_slot = Rc::clone(&window_slot);
+        move |target: HitTarget, button: TrayMouse| {
+            let HitTarget::Tray(i) = target else {
+                return;
+            };
+            let id = state.borrow().tray_icons(true).get(i).map(|t| t.id);
+            let rect = window_slot.borrow().as_ref().and_then(|w| w.screen_rect(target));
+            if let (Some(id), Some(rect), Some(tray)) = (id, rect, tray_cb.borrow().as_ref()) {
+                tray.click(id, button, rect);
+            }
+        }
+    };
 
     let bar = Rc::new(BarWindow::new(current_placement.get(), initial_view, move |event| {
         let glass_ok = taskbar_ui::glass::is_supported();
@@ -358,6 +402,17 @@ fn start() -> windows::core::Result<()> {
                         }
                     }
                     HitTarget::SysChip => start_apps::open_task_manager(),
+                    HitTarget::Tray(_) => press_tray(target, TrayMouse::Left),
+                    HitTarget::TrayMore => {
+                        let mut open = false;
+                        if let Some(win) = win_cb.borrow().as_ref() {
+                            win.toggle_control(Panel::Tray);
+                            open = win.is_panel_open(Panel::Tray);
+                        }
+                        if st_cb.borrow_mut().on(Action::SetTrayOpen(open), glass_ok).repaint {
+                            repaint_cb();
+                        }
+                    }
                     HitTarget::Net | HitTarget::Audio | HitTarget::Battery => {
                         refresh_quick(&quick_cb, hwnd_cb.get(), None);
                         if let Some(win) = win_cb.borrow().as_ref() {
@@ -413,7 +468,14 @@ fn start() -> windows::core::Result<()> {
                 }
                 None
             }
-            BarEvent::MiddleClick(_) => None,
+            BarEvent::MiddleClick(target) => {
+                press_tray(target, TrayMouse::Middle);
+                None
+            }
+            BarEvent::RightClick { target: target @ HitTarget::Tray(_), .. } => {
+                press_tray(target, TrayMouse::Right);
+                None
+            }
             BarEvent::RightClick {
                 target,
                 screen_x,
@@ -536,6 +598,7 @@ fn start() -> windows::core::Result<()> {
     let raw_win = Rc::clone(&window_slot);
     let raw_scanned = Arc::clone(&scanned_apps);
     let raw_quick = Arc::clone(&quick_slot);
+    let raw_tray = Rc::clone(&tray_slot);
     bar.set_raw_handler(move |msg, wp, lp| {
         if AppBar::is_pos_changed(msg, wp) || msg == WM_APP_RESYNC {
             raw_sync(false);
@@ -546,7 +609,13 @@ fn start() -> windows::core::Result<()> {
                 raw_repaint();
             }
             true
-        } else if created_msg != 0 && msg == created_msg {
+        } else if msg == tray::WM_APP_TRAY_CHANGED {
+            let icons = raw_tray.borrow().as_ref().map(TrayHost::icons).unwrap_or_default();
+            if raw_state.borrow_mut().on(Action::SetTray(icons), true).repaint {
+                raw_repaint();
+            }
+            true
+        } else if created_msg != 0 && msg == created_msg && wp != tray::REFRESH_MARK {
             if raw_state.borrow().config.hide_windows_taskbar
                 && let Some(h) = raw_hider.borrow().as_ref()
             {
@@ -617,6 +686,7 @@ fn start() -> windows::core::Result<()> {
         let cc_win = Rc::clone(&window_slot);
         let cc_quick = Arc::clone(&quick_slot);
         let cc_hwnd = own_hwnd.get();
+        let cc_tray = Rc::clone(&tray_slot);
         bar.attach_control(move |action| {
             let glass_ok = taskbar_ui::glass::is_supported();
             match action {
@@ -658,6 +728,16 @@ fn start() -> windows::core::Result<()> {
                     }
                     refresh_quick(&cc_quick, cc_hwnd, Some((kind, on)));
                 }
+                ControlAction::Tray { id, button, rect } => {
+                    if let Some(tray) = cc_tray.borrow().as_ref() {
+                        tray.click(id, button, rect);
+                    }
+                }
+                ControlAction::Closed => {
+                    if cc_state.borrow_mut().on(Action::SetTrayOpen(false), glass_ok).repaint {
+                        cc_repaint();
+                    }
+                }
                 ControlAction::ToggleLiveCaptions => apps::toggle_live_captions(),
                 ControlAction::OpenSettings(page) => start_apps::open_settings(page),
                 ControlAction::OpenBarMenu => {
@@ -693,12 +773,14 @@ fn start() -> windows::core::Result<()> {
 
     refresh_quick(&quick_slot, own_hwnd.get(), None);
     sync_appbar(false);
+    sync_tray();
     resync_after_startup(own_hwnd.get());
     refresh_apps();
     repaint_bar();
     bar.schedule_tick(first_delay);
 
     taskbar_ui::run();
+    tray_slot.borrow_mut().take();
 
     // Đảm bảo luôn gỡ AppBar, trả lại taskbar Windows và phá vòng tham chiếu `Rc`.
     appbar.borrow_mut().release();

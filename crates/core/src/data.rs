@@ -19,6 +19,32 @@ impl PartialEq for Pic {
     }
 }
 
+/// Nút chuột bấm lên một icon khay hệ thống.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayMouse {
+    Left,
+    Right,
+    Middle,
+}
+
+impl TrayIcon {
+    /// Tên trên một dòng cho tooltip.
+    pub fn label(&self) -> String {
+        let lines = self.tip.lines().map(str::trim).filter(|l| !l.is_empty());
+        lines.collect::<Vec<_>>().join(" · ")
+    }
+}
+
+/// Icon khay hệ thống của một ứng dụng chạy nền.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayIcon {
+    pub id: u32,
+    pub tip: String,
+    pub icon: Option<Pic>,
+    /// Người dùng chọn luôn hiện trong Cài đặt Windows; còn lại nằm sau nút mũi tên.
+    pub promoted: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowEntry {
     pub hwnd: isize,

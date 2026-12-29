@@ -58,6 +58,8 @@ pub struct Config {
     pub group_windows: bool,
     /// Hiện tên cạnh icon ứng dụng trên thanh khi đủ chỗ.
     pub app_labels: bool,
+    /// Hiện icon ứng dụng chạy nền (khay hệ thống) ở góc phải khi taskbar Windows đang ẩn.
+    pub show_tray: bool,
     /// Chế độ nền giao diện. Mặc định `Translucent` (kính mờ trong suốt).
     pub theme: ThemeMode,
     /// Độ mờ Gaussian Blur (DIP) cho nền Translucent (`1.0..=48.0`).
@@ -94,6 +96,7 @@ impl Default for Config {
             show_sys_chip: true,
             group_windows: true,
             app_labels: false,
+            show_tray: true,
             theme: ThemeMode::Translucent,
             glass_blur: 20.0,
             glass_opacity: 0.56,
@@ -173,6 +176,7 @@ impl Config {
                 ("bar", "show_sys_chip") => parse_bool(val, &mut cfg.show_sys_chip),
                 ("bar", "group_windows") => parse_bool(val, &mut cfg.group_windows),
                 ("bar", "app_labels") => parse_bool(val, &mut cfg.app_labels),
+                ("bar", "show_tray") => parse_bool(val, &mut cfg.show_tray),
                 ("behavior", "start_all_apps") => parse_bool(val, &mut cfg.start_all_apps),
                 ("theme", "mode") | ("appearance", "theme") => {
                     if let Some(t) = ThemeMode::parse(val) {
@@ -212,6 +216,7 @@ impl Config {
              show_sys_chip = {}\n\
              group_windows = {}\n\
              app_labels = {}\n\
+             show_tray = {}\n\
              \n\
              [theme]\n\
              # translucent | solid | wallpaper\n\
@@ -240,6 +245,7 @@ impl Config {
             self.show_sys_chip,
             self.group_windows,
             self.app_labels,
+            self.show_tray,
             self.theme.key(),
             self.glass_blur,
             self.glass_opacity,
@@ -303,6 +309,7 @@ mod tests {
             show_border: false,
             group_windows: false,
             app_labels: true,
+            show_tray: false,
             start_all_apps: true,
             theme: ThemeMode::Translucent,
             glass_blur: 24.0,

@@ -9,6 +9,8 @@ Taskbar tùy biến cho Windows 11 xây dựng theo đúng hướng công nghệ
 - **Vùng làm việc (AppBar)**: chừa chỗ bằng `SHAppBarMessage` (`ABM_NEW`/`QUERYPOS`/`SETPOS`/`REMOVE`), tự xử lý `ABN_POSCHANGED`, `ABN_FULLSCREENAPP`, đổi DPI/độ phân giải và `TaskbarCreated` khi Explorer khởi động lại.
 - **Ứng dụng đang mở & Icon thật**: theo dõi theo sự kiện (`SetWinEventHook`, không polling), lọc `DWMWA_CLOAKED`, trích icon thật (`WM_GETICON` → `GCLP_HICON` → image list hệ thống), hỗ trợ icon ARGB lẫn mask cũ và icon đơn sắc. Icon được thu một lần bằng Lanczos về đúng 24 px (nhân DPI) và vẽ khớp điểm ảnh.
   - Thanh chỉ hiện icon (`app_labels = true` để kèm tên). Cửa sổ cùng ứng dụng gom vào một nút có số đếm (`group_windows`), không đủ chỗ thì gom vào nút `+N`.
+  - Mọi chuyển động bám tần số quét của màn hình (60, 120, 144 Hz...): nền hover, đổi chỗ icon, cuộn, mở và đóng các bảng. Không có gì chuyển động thì không vẽ; Windows tắt "Hiệu ứng hoạt ảnh" thì mọi thứ vào chỗ ngay.
+  - Icon ứng dụng chạy nền (khay hệ thống) ở góc phải: icon ghim trong Cài đặt Windows hiện thẳng trên thanh, còn lại nằm trong bảng lưới sau mũi tên `^`. Bấm trái, phải, giữa đều chuyển cho ứng dụng. Mọi gói tin vẫn được chuyển tiếp về Explorer nên thoát thanh thì khay gốc không mất icon. Tắt bằng `show_tray = false`.
   - Thứ tự cố định, không nhảy khi đổi focus. **Kéo thả icon để sắp xếp**; thứ tự lưu ở `%APPDATA%\TaskbarUI\dock-order.txt`.
   - Vạch chỉ báo ứng dụng đang focus trượt bằng **lò xo GPU (`CreateSpringVector2/3Animation`)**.
   - Click để chuyển/thu nhỏ/khôi phục, chuột giữa để đóng cửa sổ, chuột phải mở menu ứng dụng (`Khôi phục/Thu nhỏ`, `Phóng to`, `Mở cửa sổ mới`, `Đóng`), rê chuột 420 ms hiện tooltip đầy đủ tiêu đề.
@@ -55,4 +57,4 @@ cargo run
 ```
 
 File cấu hình nằm tại `%APPDATA%\TaskbarUI\config.toml` (tự tạo ở lần chạy đầu).
-*(Lưu ý: chưa thay thế `Shell_TrayWnd` để làm System Tray proxy nhằm tránh rủi ro mất icon của app bên thứ ba như UniKey/Steam/Discord).*
+*(Lưu ý: vài ứng dụng như NVIDIA, Riot Vanguard hay Brother không đăng ký lại icon khi được yêu cầu, nên icon của chúng chỉ hiện nếu ứng dụng khởi động sau thanh.)*

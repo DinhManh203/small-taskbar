@@ -14,6 +14,19 @@ impl RectF {
     pub fn contains(self, x: f32, y: f32) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
+
+    /// Đi `k` (0..=1) quãng đường tới `to`; còn cách chưa tới 1/4 điểm thì tới luôn.
+    pub fn toward(self, to: Self, k: f32) -> Self {
+        let step = |a: f32, b: f32| if (b - a).abs() < 0.25 { b } else { a + (b - a) * k };
+        Self { x: step(self.x, to.x), y: step(self.y, to.y), w: step(self.w, to.w), h: step(self.h, to.h) }
+    }
+
+    /// Khung nhỏ nhất chứa cả hai.
+    pub fn union(self, o: Self) -> Self {
+        let (x, y) = (self.x.min(o.x), self.y.min(o.y));
+        let (r, b) = ((self.x + self.w).max(o.x + o.w), (self.y + self.h).max(o.y + o.h));
+        Self { x, y, w: r - x, h: b - y }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +36,10 @@ pub enum HitTarget {
     App(usize),
     /// Nút `+N`; giá trị là chỉ số nhóm đầu tiên bị ẩn.
     Overflow(usize),
+    /// Icon khay hệ thống thứ `n` đang hiện.
+    Tray(usize),
+    /// Mũi tên mở bảng các icon khay không ghim.
+    TrayMore,
     Net,
     Audio,
     Battery,
@@ -44,6 +61,9 @@ pub struct BarLayout {
     pub sys_chip: Option<RectF>,
     pub apps: Vec<RectF>,
     pub overflow: Option<RectF>,
+    /// Một ô cho mỗi icon khay; ô rộng 0 là icon không đủ chỗ hiện.
+    pub tray: Vec<RectF>,
+    pub tray_more: Option<RectF>,
     pub net: RectF,
     pub audio: RectF,
     pub battery: Option<RectF>,
@@ -59,6 +79,10 @@ const ITEM_GAP: f32 = 3.0;
 
 pub const START_W: f32 = 40.0;
 pub const SYS_CHIP_W: f32 = 132.0;
+/// Cỡ icon khay hệ thống (DIP), cũng là cỡ icon được trích sẵn.
+pub const TRAY_ICON: f32 = 16.0;
+const TRAY_W: f32 = 26.0;
+const TRAY_MORE_W: f32 = 18.0;
 pub const NET_W: f32 = 25.0;
 pub const AUDIO_W: f32 = 25.0;
 pub const BATTERY_W: f32 = 54.0;
@@ -74,16 +98,52 @@ const APP_SLOT_ICON: f32 = 40.0;
 const APP_SLOT_MAX: f32 = 168.0;
 const OVERFLOW_W: f32 = 40.0;
 
+/// Những gì cần biết để xếp chỗ trên thanh.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BarSpec {
+    pub width: f32,
+    pub height: f32,
+    pub app_count: usize,
+    /// Hiện tên cạnh icon ứng dụng khi đủ chỗ.
+    pub labels: bool,
+    pub status: StatusSnapshot,
+    pub tray_count: usize,
+    pub tray_more: bool,
+    pub clustered: bool,
+    pub show_sys_chip: bool,
+}
+
 impl BarLayout {
-    pub fn compute(
-        width: f32,
-        height: f32,
-        app_count: usize,
-        labels: bool,
-        status: StatusSnapshot,
-        clustered: bool,
-        show_sys_chip: bool,
-    ) -> Self {
+    /// Bố cục trung gian khi thanh trượt từ `self` tới `to`. `apps` và `tray` hai bên phải cùng thứ tự.
+    pub fn toward(&self, to: &Self, k: f32) -> Self {
+        let opt = |a: Option<RectF>, b: Option<RectF>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.toward(b, k)),
+            _ => b,
+        };
+        let all = |a: &[RectF], b: &[RectF]| -> Vec<RectF> {
+            b.iter().enumerate().map(|(i, &t)| a.get(i).map_or(t, |f| f.toward(t, k))).collect()
+        };
+        Self {
+            left_cluster: opt(self.left_cluster, to.left_cluster),
+            center_cluster: self.center_cluster.toward(to.center_cluster, k),
+            right_cluster: self.right_cluster.toward(to.right_cluster, k),
+            start: self.start.toward(to.start, k),
+            sys_chip: opt(self.sys_chip, to.sys_chip),
+            apps: all(&self.apps, &to.apps),
+            overflow: opt(self.overflow, to.overflow),
+            tray: all(&self.tray, &to.tray),
+            tray_more: opt(self.tray_more, to.tray_more),
+            net: self.net.toward(to.net, k),
+            audio: self.audio.toward(to.audio, k),
+            battery: opt(self.battery, to.battery),
+            clock: self.clock.toward(to.clock, k),
+            show_desktop: self.show_desktop.toward(to.show_desktop, k),
+            ..to.clone()
+        }
+    }
+
+    pub fn compute(spec: BarSpec) -> Self {
+        let BarSpec { width, height, app_count, labels, status, tray_count, tray_more, clustered, show_sys_chip } = spec;
         let item_h = (height - PAD_Y * 2.0).max(16.0);
         let y = PAD_Y;
 
@@ -146,7 +206,21 @@ impl BarLayout {
             h: item_h,
         };
         let avail_x = left_cluster.map_or(left_x, |c| c.x + c.w + CLUSTER_GAP);
-        let right_start = (net.x - CLUSTER_PAD_X).max(avail_x);
+
+        // Khay hệ thống đứng trước nút mạng; chừa chỗ cho Start và vài ứng dụng, thiếu thì bỏ icon ngoài cùng.
+        rx = net.x;
+        let keep = avail_x + CLUSTER_PAD_X * 3.0 + CLUSTER_GAP + START_W + APP_SLOT_ICON * 3.0 + TRAY_MORE_W;
+        let fits = ((rx - keep) / TRAY_W).max(0.0) as usize;
+        let mut tray = vec![RectF::default(); tray_count];
+        for slot in tray.iter_mut().rev().take(fits) {
+            rx -= TRAY_W;
+            *slot = RectF { x: rx, y, w: TRAY_W, h: item_h };
+        }
+        let tray_more = tray_more.then(|| {
+            rx -= TRAY_MORE_W;
+            RectF { x: rx, y, w: TRAY_MORE_W, h: item_h }
+        });
+        let right_start = (rx - CLUSTER_PAD_X).max(avail_x);
         let right_cluster = RectF {
             x: right_start,
             y: 0.0,
@@ -191,6 +265,8 @@ impl BarLayout {
             sys_chip,
             apps: app_rects,
             overflow,
+            tray,
+            tray_more,
             net,
             audio,
             battery,
@@ -227,6 +303,12 @@ impl BarLayout {
         if self.net.contains(x, y) {
             return HitTarget::Net;
         }
+        if self.tray_more.is_some_and(|r| r.contains(x, y)) {
+            return HitTarget::TrayMore;
+        }
+        if let Some(i) = self.tray.iter().position(|r| r.contains(x, y)) {
+            return HitTarget::Tray(i);
+        }
         for (i, r) in self.apps.iter().enumerate() {
             if r.contains(x, y) {
                 return HitTarget::App(i);
@@ -260,7 +342,19 @@ fn fit_dock(count: usize, avail: f32, labels: bool) -> (f32, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::NetKind;
+    use crate::data::{AudioStatus, NetKind};
+
+    const BASE: BarSpec = BarSpec {
+        width: 1440.0,
+        height: 40.0,
+        app_count: 0,
+        labels: false,
+        status: StatusSnapshot { net: NetKind::Offline, audio: AudioStatus { level: 0, muted: false }, battery: None },
+        tray_count: 0,
+        tray_more: false,
+        clustered: true,
+        show_sys_chip: true,
+    };
 
     #[test]
     fn clustered_layout_keeps_islands_separated_and_hits_targets() {
@@ -268,7 +362,7 @@ mod tests {
             net: NetKind::Wifi,
             ..Default::default()
         };
-        let l = BarLayout::compute(1440.0, 40.0, 3, true, status, true, true);
+        let l = BarLayout::compute(BarSpec { app_count: 3, labels: true, status, ..BASE });
         let (left, center) = (l.left_cluster.unwrap(), l.center_cluster);
         assert!(left.x + left.w <= center.x);
         assert!(l.start.x > center.x && l.start.x + l.start.w <= l.apps[0].x);
@@ -286,12 +380,41 @@ mod tests {
     }
 
     #[test]
+    fn tray_sits_before_network_and_yields_to_dock() {
+        let l = BarLayout::compute(BarSpec { app_count: 5, tray_count: 3, tray_more: true, ..BASE });
+        let more = l.tray_more.unwrap();
+        assert!(l.right_cluster.x < more.x && more.x + more.w <= l.tray[0].x);
+        assert_eq!(l.tray[2].x + l.tray[2].w, l.net.x);
+        assert_eq!(l.hit_test(l.tray[1].x + 3.0, 20.0), HitTarget::Tray(1));
+        assert_eq!(l.hit_test(more.x + 3.0, 20.0), HitTarget::TrayMore);
+        assert!(l.center_cluster.x + l.center_cluster.w <= l.right_cluster.x);
+
+        let tight = BarLayout::compute(BarSpec { width: 800.0, app_count: 9, tray_count: 30, tray_more: true, ..BASE });
+        assert!(tight.tray[0].w == 0.0 && tight.tray[29].w > 0.0);
+        assert!(!tight.apps.is_empty() && tight.overflow.is_some());
+        assert!(tight.center_cluster.x + tight.center_cluster.w <= tight.right_cluster.x);
+    }
+
+    #[test]
+    fn layout_glides_to_target_and_stops() {
+        let a = BarLayout::compute(BarSpec { app_count: 3, ..BASE });
+        let b = BarLayout::compute(BarSpec { app_count: 5, tray_count: 2, ..BASE });
+        let mid = a.toward(&b, 0.5);
+        assert_eq!(mid.apps.len(), 5);
+        assert!(mid.start.x < a.start.x && mid.start.x > b.start.x);
+        assert_eq!(a.toward(&b, 1.0), b);
+        let mut now = a;
+        let steps = (0..200).take_while(|_| { now = now.toward(&b, 0.12); now != b }).count();
+        assert!(steps < 100);
+    }
+
+    #[test]
     fn dock_shrinks_to_icons_then_overflows() {
-        let dock = |n| BarLayout::compute(1440.0, 40.0, n, true, StatusSnapshot::default(), true, true);
+        let dock = |n| BarLayout::compute(BarSpec { app_count: n, labels: true, ..BASE });
         let few = dock(4);
         assert!(few.apps[0].w >= APP_SLOT_LABEL_MIN && few.overflow.is_none());
 
-        let icons = BarLayout::compute(1440.0, 40.0, 4, false, StatusSnapshot::default(), true, true);
+        let icons = BarLayout::compute(BarSpec { app_count: 4, ..BASE });
         assert!(icons.apps.iter().all(|r| r.w == APP_SLOT_ICON) && icons.overflow.is_none());
 
         let many = dock(14);

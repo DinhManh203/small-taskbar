@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
+const SHOW_SETTLE: Duration = Duration::from_millis(400);
 const STOP_EVENT_NAME: PCWSTR = w!("Local\\TaskbarUI.Guard.Stop");
 /// Tin nhắn báo `Shell_TrayWnd`/`Shell_SecondaryTrayWnd` vừa bị Windows cho hiện lại.
 pub const WM_APP_TRAY_SHOWN: u32 = WM_APP + 4;
@@ -144,6 +145,16 @@ fn find_taskbars() -> Vec<HWND> {
     out
 }
 
+/// Taskbar chính của Explorer, nơi giữ khay hệ thống thật.
+pub(crate) fn explorer_tray() -> Option<HWND> {
+    find_taskbars().into_iter().find(|&hwnd| {
+        let mut class = [0u16; 32];
+        // SAFETY: `class` sống trong lời gọi.
+        let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        String::from_utf16_lossy(&class[..n]) == "Shell_TrayWnd"
+    })
+}
+
 fn explorer_pid(bars: &[HWND]) -> u32 {
     let mut pid = 0u32;
     if let Some(&first) = bars.first() {
@@ -240,6 +251,8 @@ pub fn restore_now() {
         }
     }
 
+    // Tắt tự ẩn khi taskbar chưa trượt ra xong có thể khiến Explorer để nó trống trơn.
+    std::thread::sleep(SHOW_SETTLE);
     if let Some(st) = saved {
         set_autohide(st.autohide);
         for mut area in st.work_areas {

@@ -23,15 +23,15 @@ use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::glass::{self, GlassBrush};
+use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
 use crate::painter::WarpPainter;
 use crate::text::TextEngine;
 
@@ -105,6 +105,7 @@ fn ensure_classes() -> HINSTANCE {
 }
 
 struct VisualStack {
+    hwnd: HWND,
     _target: DesktopWindowTarget,
     root: ContainerVisual,
     clip_geom: CompositionRoundedRectangleGeometry,
@@ -141,6 +142,7 @@ impl VisualStack {
         kids.InsertAtTop(&glass_visual)?;
         kids.InsertAtTop(&content_visual)?;
         Ok(Self {
+            hwnd,
             _target: target,
             root,
             clip_geom,
@@ -239,6 +241,9 @@ struct MenuState {
     items: RefCell<Vec<MenuItem>>,
     rects: RefCell<Vec<(f32, f32)>>,
     hovered: Cell<Option<usize>>,
+    glow: Glow<usize>,
+    lap: Lap,
+    shown: Cell<bool>,
     palette: Cell<Palette>,
     radius: Cell<f32>,
     show_border: Cell<bool>,
@@ -287,6 +292,9 @@ impl PopupMenu {
             items: RefCell::new(Vec::new()),
             rects: RefCell::new(Vec::new()),
             hovered: Cell::new(None),
+            glow: Glow::default(),
+            lap: Lap::default(),
+            shown: Cell::new(false),
             palette: Cell::new(Palette::default()),
             radius: Cell::new(4.0),
             show_border: Cell::new(false),
@@ -345,6 +353,8 @@ impl PopupMenu {
         *self.state.items.borrow_mut() = items;
         *self.state.rects.borrow_mut() = rects;
         self.state.hovered.set(None);
+        self.state.glow.clear();
+        self.state.lap.finish(self.hwnd, false);
         self.state.palette.set(palette);
         self.state.radius.set(radius);
         self.state.show_border.set(show_border);
@@ -362,7 +372,7 @@ impl PopupMenu {
                 blur_sigma,
             },
         );
-        self.state.paint(logical_h);
+        self.state.paint();
 
         // SAFETY: Đặt vị trí, cắt góc 4 px và hiển thị menu.
         unsafe {
@@ -376,21 +386,20 @@ impl PopupMenu {
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
             apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
+            let slide = if above { 6.0 * scale } else { -6.0 * scale };
+            motion::reveal(self.hwnd, &self.state.compositor, &self.state.visuals.root, slide, true);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        self.state.shown.set(true);
     }
 
     pub fn is_visible(&self) -> bool {
-        // SAFETY: Chỉ đọc trạng thái hiển thị của cửa sổ menu.
-        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        self.state.shown.get()
     }
 
     pub fn hide(&self) {
-        // SAFETY: Ẩn cửa sổ menu; bỏ qua lỗi.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+        self.state.hide(self.hwnd);
     }
 }
 
@@ -413,7 +422,14 @@ impl MenuState {
             .position(|&(top, h)| y >= top && y < top + h)
     }
 
-    fn paint(&self, logical_h: f32) {
+    fn hide(&self, hwnd: HWND) {
+        if self.shown.replace(false) {
+            motion::fade_out(hwnd, &self.compositor, &self.visuals.root);
+        }
+    }
+
+    fn paint(&self) {
+        let logical_h = self.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
         let Some(surface) = self.visuals.surface.borrow().clone() else {
             return;
         };
@@ -421,7 +437,7 @@ impl MenuState {
         let pal = self.palette.get();
         let rad = self.radius.get();
         let show_border = self.show_border.get();
-        let hovered = self.hovered.get();
+        let moving = self.glow.step(self.hovered.get().as_slice(), self.lap.next());
         let items = self.items.borrow();
         let rects = self.rects.borrow();
         let b = 1.0 / scale;
@@ -467,7 +483,9 @@ impl MenuState {
                             &sep_b,
                         );
                     }
-                    if hovered == Some(i) {
+                    let level = self.glow.of(i);
+                    if level > 0.0 {
+                        hov_b.SetOpacity(level);
                         let rr = D2D1_ROUNDED_RECT {
                             rect: D2D_RECT_F {
                                 left: PAD,
@@ -499,6 +517,7 @@ impl MenuState {
                 }
             }
         });
+        self.lap.finish(self.visuals.hwnd, moving);
     }
 }
 
@@ -524,19 +543,25 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
     };
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
-            // SAFETY: Tự ẩn khi mất focus.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+        WM_APP_FRAME => {
+            if st.shown.get() {
+                st.paint();
             }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_FADE_OUT => {
+            motion::finish_fade_out(hwnd);
+            LRESULT(0)
+        }
+        // Đang mờ dần để đóng thì không nhận thao tác nữa.
+        WM_LBUTTONUP | WM_MOUSEMOVE if !st.shown.get() => LRESULT(0),
+        WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
+            st.hide(hwnd);
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == 0x1B => {
             // Esc
-            // SAFETY: Ẩn menu khi bấm Esc.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            st.hide(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -556,16 +581,14 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let next = st.hit(y);
             if next != st.hovered.get() {
                 st.hovered.set(next);
-                let h = st.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
-                st.paint(h);
+                st.paint();
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
             if st.hovered.replace(None).is_some() {
-                let h = st.rects.borrow().last().map_or(PAD * 2.0, |&(t, h)| t + h + PAD);
-                st.paint(h);
+                st.paint();
             }
             LRESULT(0)
         }
@@ -583,10 +606,7 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             let action = st
                 .hit(y)
                 .and_then(|i| st.items.borrow().get(i).map(|m| m.action));
-            // SAFETY: Ẩn menu trước khi thực thi lệnh để thao tác không bị che.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            st.hide(hwnd);
             if let Some(a) = action {
                 (st.on_pick)(a);
             }
@@ -602,6 +622,7 @@ struct TipState {
     painter: Rc<WarpPainter>,
     text: Rc<TextEngine>,
     visuals: VisualStack,
+    shown: Cell<bool>,
 }
 
 pub struct Tooltip {
@@ -639,6 +660,7 @@ impl Tooltip {
             painter,
             text,
             visuals,
+            shown: Cell::new(false),
         });
         let raw = Rc::into_raw(Rc::clone(&state));
         // SAFETY: Thu hồi đúng một lần trong `WM_NCDESTROY`.
@@ -729,14 +751,16 @@ impl Tooltip {
                 SWP_NOACTIVATE,
             );
             apply_round_region(self.hwnd, phys_w, phys_h, (radius * scale).round() as i32);
+            let slide = if above { 4.0 * scale } else { -4.0 * scale };
+            motion::reveal(self.hwnd, &self.state.compositor, &self.state.visuals.root, slide, true);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
+        self.state.shown.set(true);
     }
 
     pub fn hide(&self) {
-        // SAFETY: Ẩn tooltip.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        if self.state.shown.replace(false) {
+            motion::fade_out(self.hwnd, &self.state.compositor, &self.state.visuals.root);
         }
     }
 }
@@ -768,6 +792,10 @@ unsafe extern "system" fn tip_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
     }
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wp.0 == TIMER_FADE_OUT => {
+            motion::finish_fade_out(hwnd);
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         // SAFETY: Chuyển tiếp mặc định.
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },

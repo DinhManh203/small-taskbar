@@ -199,7 +199,7 @@ fn read_dib_bgra(dc: HDC, bmp: HBITMAP, w: u32, h: u32) -> Option<Vec<u8>> {
     (rows > 0).then_some(buf)
 }
 
-fn hicon_to_pic(hicon: HICON, target_px: u32) -> Option<Pic> {
+pub(crate) fn hicon_to_pic(hicon: HICON, target_px: u32) -> Option<Pic> {
     let mut info = ICONINFO::default();
     // SAFETY: `GetIconInfo` cấp phát `hbmMask` và `hbmColor`, bọc `OwnedBitmap` để luôn giải phóng.
     if unsafe { GetIconInfo(hicon, &mut info) }.is_err() {

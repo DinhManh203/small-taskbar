@@ -6,6 +6,7 @@ pub mod control;
 pub mod glass;
 mod glyph;
 pub mod icons;
+pub mod motion;
 pub mod painter;
 pub mod popup;
 pub mod spring;

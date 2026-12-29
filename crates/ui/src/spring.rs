@@ -23,10 +23,18 @@ pub fn animations_enabled() -> bool {
 }
 
 /// Quy đổi chu kỳ `T` sang `Period = T / (2π)` của `Windows.UI.Composition`.
-fn period(t_secs: f32) -> TimeSpan {
+pub fn period(t_secs: f32) -> TimeSpan {
     TimeSpan {
         duration: ((f64::from(t_secs) / std::f64::consts::TAU) * 10_000_000.0).round() as i64,
     }
+}
+
+/// Đặt thẳng vạch chỉ báo vào chỗ, bỏ lò xo đang chạy.
+pub fn place_indicator(visual: &windows::UI::Composition::SpriteVisual, x: f32, y: f32, w: f32, h: f32) {
+    let _ = visual.StopAnimation(windows::core::h!("Offset"));
+    let _ = visual.StopAnimation(windows::core::h!("Size"));
+    let _ = visual.SetOffset(Vector3 { x, y, z: 0.0 });
+    let _ = visual.SetSize(Vector2 { x: w, y: h });
 }
 
 pub fn animate_indicator(
@@ -41,8 +49,7 @@ pub fn animate_indicator(
     let pos = Vector3 { x, y, z: 0.0 };
     let size = Vector2 { x: w, y: h };
     if !animations_enabled() {
-        let _ = visual.SetOffset(pos);
-        let _ = visual.SetSize(size);
+        place_indicator(visual, x, y, w, h);
         return;
     }
     let damping = if smooth { 1.0 } else { 0.78 };

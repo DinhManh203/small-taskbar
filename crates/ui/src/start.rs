@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use taskbar_core::color::{Color, Palette};
 use taskbar_core::layout::APP_ICON;
 use taskbar_core::start::{PowerKind, Section, StartAction, StartApp, StartState};
-use windows::Foundation::Numerics::{Vector2, Vector3};
+use windows::Foundation::Numerics::Vector2;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
@@ -29,10 +29,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, SW_HIDE,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, 
     SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WNDCLASSEXW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
@@ -40,7 +40,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::glass::{self, GlassBrush};
 use crate::{glyph, icons};
 use crate::painter::{WarpPainter, draw_pic};
-use crate::spring;
+use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
 use crate::text::TextEngine;
 
 const START_CLASS: PCWSTR = w!("TaskbarUiStartMenu");
@@ -114,6 +114,10 @@ struct StartInner {
     visible: Cell<bool>,
     last_dismissed: Cell<Option<Instant>>,
     hovered: Cell<StartHit>,
+    glow: Glow<StartHit>,
+    lap: Lap,
+    /// Vị trí cuộn đang thấy, trượt dần tới `data.scroll`.
+    scroll: Cell<f32>,
     tracking: Cell<bool>,
     on_action: Rc<dyn Fn(StartAction, Option<String>)>,
 }
@@ -194,6 +198,9 @@ impl StartWindow {
             visible: Cell::new(false),
             last_dismissed: Cell::new(None),
             hovered: Cell::new(StartHit::None),
+            glow: Glow::default(),
+            lap: Lap::default(),
+            scroll: Cell::new(0.0),
             tracking: Cell::new(false),
             on_action: Rc::new(on_action),
         });
@@ -256,6 +263,7 @@ impl StartWindow {
         self.inner.data.borrow_mut().reset_open();
         self.inner.hovered.set(StartHit::None);
         self.inner.sync_surface_and_glass(phys_w, phys_h, &style);
+        self.inner.snap();
         self.inner.paint_sized(lw, lh);
 
         // SAFETY: Đặt vị trí, cắt bo góc 4 px và mở menu Start.
@@ -270,30 +278,12 @@ impl StartWindow {
                 windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0),
             );
             apply_round_region(self.hwnd, phys_w, phys_h, (style.radius * scale).round() as i32);
+            let slide = if above { 10.0 * scale } else { -10.0 * scale };
+            motion::reveal(self.hwnd, &self.inner.compositor, &self.inner.root, slide, style.smooth_motion);
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = SetForegroundWindow(self.hwnd);
         }
         self.inner.visible.set(true);
-
-        if spring::animations_enabled() {
-            let slide_y = if above { 10.0 * scale } else { -10.0 * scale };
-            let _ = self.inner.root.SetOffset(Vector3 {
-                x: 0.0,
-                y: slide_y,
-                z: 0.0,
-            });
-            if let Ok(anim) = self.inner.compositor.CreateSpringVector3Animation() {
-                let _ = anim.SetPeriod(windows::Foundation::TimeSpan {
-                    duration: ((0.24_f64 / std::f64::consts::TAU) * 10_000_000.0).round() as i64,
-                });
-                let _ = anim.SetDampingRatio(if style.smooth_motion { 1.0 } else { 0.80 });
-                let target: windows::Foundation::IReference<Vector3> = Vector3::zero().into();
-                let _ = anim.SetFinalValue(&target);
-                let _ = self.inner.root.StartAnimation(windows::core::h!("Offset"), &anim);
-            }
-        } else {
-            let _ = self.inner.root.SetOffset(Vector3::zero());
-        }
     }
 }
 
@@ -315,10 +305,7 @@ impl StartInner {
         if from_deactivate {
             self.last_dismissed.set(Some(Instant::now()));
         }
-        // SAFETY: Ẩn cửa sổ Start.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
+        motion::fade_out(self.hwnd, &self.compositor, &self.root);
     }
 
     fn sync_surface_and_glass(&self, phys_w: i32, phys_h: i32, style: &StartStyle) {
@@ -442,7 +429,7 @@ impl StartInner {
         if !(PAD..PAD + LIST_W).contains(&x) || y < LIST_TOP {
             return StartHit::None;
         }
-        let list_y = y - LIST_TOP + data.scroll;
+        let list_y = y - LIST_TOP + self.scroll.get();
         if data.sections.is_empty() {
             let row = (list_y / ROW_H) as usize;
             return if row < data.hits.len() { StartHit::App(row) } else { StartHit::None };
@@ -516,6 +503,35 @@ impl StartInner {
         self.paint_sized(MENU_W, MENU_H);
     }
 
+    /// Nội dung vừa đổi hẳn: vào chỗ ngay, không cuộn hay mờ từ trạng thái cũ sang.
+    fn snap(&self) {
+        self.glow.clear();
+        self.scroll.set(self.data.borrow().scroll);
+        self.lap.finish(self.hwnd, false);
+    }
+
+    /// Tiến các chuyển động tới thời điểm hiện tại; `true` nếu còn dở dang.
+    fn advance(&self, data: &StartState) -> bool {
+        let dt = self.lap.next();
+        let mut hot = Vec::with_capacity(2);
+        if data.navigating || data.sections.is_empty() {
+            hot.push(StartHit::App(data.selected));
+        }
+        match self.hovered.get() {
+            StartHit::App(_) | StartHit::None => {}
+            other => hot.push(other),
+        }
+        if data.power_open && !hot.contains(&StartHit::Power) {
+            hot.push(StartHit::Power);
+        }
+        let glowing = self.glow.step(&hot, dt);
+        let left = data.scroll - self.scroll.get();
+        let near = left.abs() < 0.3;
+        let step = if near { left } else { left * motion::progress(dt, motion::TAU_SCROLL) };
+        self.scroll.set(self.scroll.get() + step);
+        glowing || !near
+    }
+
     fn paint_sized(&self, w: f32, h: f32) {
         let Some(surface) = self.surface.borrow().clone() else {
             return;
@@ -523,6 +539,8 @@ impl StartInner {
         let style = self.style.get();
         let scale = style.scale.max(0.1);
         let data = self.data.borrow();
+        let moving = self.advance(&data);
+        let scroll = self.scroll.get();
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let Some(b) = Brushes::new(rt, &style.palette) else {
                 return;
@@ -551,7 +569,7 @@ impl StartInner {
             let total = content_height(&data);
             if total > LIST_H {
                 let bar_h = (LIST_H * LIST_H / total).max(28.0);
-                let y = LIST_TOP + data.scroll / (total - LIST_H) * (LIST_H - bar_h);
+                let y = LIST_TOP + scroll / (total - LIST_H) * (LIST_H - bar_h);
                 // SAFETY: Thanh cuộn mảnh ở lề phải.
                 unsafe { rt.FillRoundedRectangle(&rrect(w - 9.0, y, 3.0, bar_h, 1.5), &b.track) };
             }
@@ -562,6 +580,19 @@ impl StartInner {
                 unsafe { rt.DrawRoundedRectangle(&edge, &b.border, px, None) };
             }
         });
+        self.lap.finish(self.hwnd, moving);
+    }
+
+    /// Nền sáng của ô `hit`, đậm nhạt theo tiến độ hiệu ứng.
+    fn paint_glow(&self, rt: &ID2D1RenderTarget, b: &Brushes, hit: StartHit, shape: &D2D1_ROUNDED_RECT) {
+        let level = self.glow.of(hit);
+        if level > 0.0 {
+            // SAFETY: Đổi độ đậm của brush rồi tô trong phiên `BeginDraw`.
+            unsafe {
+                b.hover.SetOpacity(level);
+                rt.FillRoundedRectangle(shape, &b.hover);
+            }
+        }
     }
 
     fn paint_search(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32, px: f32) {
@@ -593,7 +624,7 @@ impl StartInner {
     fn paint_grid(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32) {
         let t = &self.text;
         for (section, top) in section_tops(data) {
-            let y0 = LIST_TOP + top - data.scroll;
+            let y0 = LIST_TOP + top - self.scroll.get();
             if y0 > LIST_TOP + LIST_H {
                 break;
             }
@@ -605,10 +636,7 @@ impl StartInner {
                     continue;
                 }
                 let hit = section.start + i;
-                if data.navigating && data.selected == hit {
-                    // SAFETY: Nền của ô đang chọn.
-                    unsafe { rt.FillRoundedRectangle(&rrect(x, y, TILE_W, TILE_H, rad), &b.hover) };
-                }
+                self.paint_glow(rt, b, StartHit::App(hit), &rrect(x, y, TILE_W, TILE_H, rad));
                 let app = &data.apps[data.hits[hit]];
                 self.paint_icon(rt, b, app, x + (TILE_W - APP_ICON) * 0.5, y + 10.0);
                 t.draw(rt, &app.name, &t.tile_fmt, (x + 4.0, y + 39.0, TILE_W - 8.0, 20.0), &b.text);
@@ -619,16 +647,14 @@ impl StartInner {
     fn paint_results(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32) {
         let t = &self.text;
         for (i, &app) in data.hits.iter().enumerate() {
-            let y = LIST_TOP + i as f32 * ROW_H - data.scroll;
+            let y = LIST_TOP + i as f32 * ROW_H - self.scroll.get();
             if y + ROW_H < LIST_TOP || y > LIST_TOP + LIST_H {
                 continue;
             }
+            self.paint_glow(rt, b, StartHit::App(i), &rrect(PAD, y + 1.0, LIST_W, ROW_H - 2.0, rad));
             if data.selected == i {
-                // SAFETY: Nền của dòng đang chọn và vạch nhấn bên trái.
-                unsafe {
-                    rt.FillRoundedRectangle(&rrect(PAD, y + 1.0, LIST_W, ROW_H - 2.0, rad), &b.hover);
-                    rt.FillRoundedRectangle(&rrect(PAD, y + 10.0, 3.0, ROW_H - 20.0, 1.5), &b.accent);
-                }
+                // SAFETY: Vạch nhấn bên trái của dòng đang chọn.
+                unsafe { rt.FillRoundedRectangle(&rrect(PAD, y + 10.0, 3.0, ROW_H - 20.0, 1.5), &b.accent) };
             }
             let app = &data.apps[app];
             self.paint_icon(rt, b, app, PAD + 12.0, y + (ROW_H - APP_ICON) * 0.5);
@@ -638,7 +664,6 @@ impl StartInner {
 
     fn paint_footer(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32, px: f32) {
         let t = &self.text;
-        let hov = self.hovered.get();
         let fy = MENU_H - FOOTER_H;
         let username = self.username.borrow();
         let initial: String = username.chars().take(1).flat_map(char::to_uppercase).collect();
@@ -653,10 +678,7 @@ impl StartInner {
         t.draw(rt, &username, &t.menu_fmt, (PAD + 42.0, fy, 260.0, FOOTER_H), &b.text);
         for (hit, x) in footer_buttons() {
             let y = fy + (FOOTER_H - FOOT_BTN) * 0.5;
-            if hov == hit || (hit == StartHit::Power && data.power_open) {
-                // SAFETY: Nền hover của nút ở chân menu.
-                unsafe { rt.FillRoundedRectangle(&rrect(x, y, FOOT_BTN, FOOT_BTN, rad), &b.hover) };
-            }
+            self.paint_glow(rt, b, hit, &rrect(x, y, FOOT_BTN, FOOT_BTN, rad));
             let icon = if hit == StartHit::Power { glyph::POWER } else { glyph::SETTINGS };
             t.draw(rt, icon, &t.icon_fmt, (x, y, FOOT_BTN, FOOT_BTN), &b.text);
         }
@@ -672,11 +694,8 @@ impl StartInner {
         }
         for (i, (icon, label, _)) in POWER_ITEMS.iter().enumerate() {
             let ry = y + POWER_PAD + i as f32 * POWER_ROW_H;
-            if hov == StartHit::PowerItem(i) {
-                let row = rrect(x + POWER_PAD, ry, w - POWER_PAD * 2.0, POWER_ROW_H, rad);
-                // SAFETY: Nền hover của dòng.
-                unsafe { rt.FillRoundedRectangle(&row, &b.hover) };
-            }
+            let row = rrect(x + POWER_PAD, ry, w - POWER_PAD * 2.0, POWER_ROW_H, rad);
+            self.paint_glow(rt, b, StartHit::PowerItem(i), &row);
             t.draw(rt, icon, &t.icon_fmt, (x + 8.0, ry, 32.0, POWER_ROW_H), &b.text);
             t.draw(rt, label, &t.menu_fmt, (x + 46.0, ry, w - 54.0, POWER_ROW_H), &b.text);
         }
@@ -831,6 +850,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_APP_FRAME => {
+            if st.visible.get() {
+                st.paint();
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_FADE_OUT => {
+            motion::finish_fade_out(hwnd);
+            LRESULT(0)
+        }
+        // Đang mờ dần để đóng thì không nhận thao tác nữa.
+        WM_CHAR | WM_KEYDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(true);
             LRESULT(0)
@@ -840,6 +871,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 && !ch.is_control()
             {
                 st.data.borrow_mut().push_char(ch);
+                st.snap();
                 st.paint();
             }
             LRESULT(0)
@@ -851,10 +883,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if close {
                     st.hide(false);
                 } else {
+                    st.snap();
                     st.paint();
                 }
             } else if vk == VK_BACK.0 {
                 st.data.borrow_mut().backspace();
+                st.snap();
                 st.paint();
             } else if vk == VK_RETURN.0 {
                 let idx = st.data.borrow().selected_app();

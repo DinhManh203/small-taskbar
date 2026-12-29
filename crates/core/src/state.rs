@@ -3,7 +3,7 @@
 use crate::clock::LocalTime;
 use crate::color::{Palette, ThemeMode, WallpaperTint};
 use crate::config::{Config, Edge};
-use crate::data::{MenuAction, MenuItem, QuickStatus, StatusSnapshot, SystemMetrics, WindowEntry};
+use crate::data::{MenuAction, MenuItem, QuickStatus, StatusSnapshot, SystemMetrics, TrayIcon, WindowEntry};
 use crate::groups::{AppArranger, AppGroup};
 use crate::layout::HitTarget;
 
@@ -18,6 +18,9 @@ pub struct AppState {
     pub status: StatusSnapshot,
     pub metrics: SystemMetrics,
     pub quick: QuickStatus,
+    tray: Vec<TrayIcon>,
+    /// Bảng icon khay sau mũi tên đang mở.
+    pub tray_open: bool,
     pub wallpaper_tint: Option<WallpaperTint>,
     pub glass_active: bool,
     pub fullscreen: bool,
@@ -34,6 +37,8 @@ pub enum Action {
     SetStatus(StatusSnapshot),
     SetMetrics(SystemMetrics),
     SetQuick(QuickStatus),
+    SetTray(Vec<TrayIcon>),
+    SetTrayOpen(bool),
     SetWallpaperTint(Option<WallpaperTint>),
     SetGlassAvailable(bool),
     SetFullscreen(bool),
@@ -67,6 +72,8 @@ impl AppState {
             status: StatusSnapshot::default(),
             metrics: SystemMetrics::default(),
             quick: QuickStatus::default(),
+            tray: Vec::new(),
+            tray_open: false,
             wallpaper_tint: None,
             glass_active,
             fullscreen: false,
@@ -85,6 +92,11 @@ impl AppState {
         };
         self.palette =
             Palette::for_mode(self.config.theme, tint, self.config.glass_opacity, self.glass_active);
+    }
+
+    /// Icon khay hiện thẳng trên thanh (`promoted`) hoặc nằm trong bảng sau mũi tên.
+    pub fn tray_icons(&self, promoted: bool) -> Vec<TrayIcon> {
+        self.tray.iter().filter(|t| t.promoted == promoted).cloned().collect()
     }
 
     /// Xếp lại dock từ các cửa sổ đang có sau khi đổi `group_windows` hoặc kéo nút.
@@ -142,6 +154,15 @@ impl AppState {
             Action::SetQuick(quick) => {
                 let changed = self.quick != quick;
                 self.quick = quick;
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetTray(tray) => {
+                let changed = self.tray != tray;
+                self.tray = tray;
+                Update { repaint: changed, ..Default::default() }
+            }
+            Action::SetTrayOpen(open) => {
+                let changed = std::mem::replace(&mut self.tray_open, open) != open;
                 Update { repaint: changed, ..Default::default() }
             }
             Action::SetWallpaperTint(tint) => {

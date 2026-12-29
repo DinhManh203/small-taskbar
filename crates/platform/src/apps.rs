@@ -285,7 +285,7 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-fn process_exe_path(hwnd: HWND) -> Option<String> {
+pub(crate) fn process_exe_path(hwnd: HWND) -> Option<String> {
     let mut pid = 0u32;
     // SAFETY: `pid` nằm trên stack; handle tiến trình luôn được đóng.
     unsafe {

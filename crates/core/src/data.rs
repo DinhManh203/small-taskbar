@@ -165,6 +165,8 @@ pub enum MenuAction {
     /// Mở một chương trình của Windows, ví dụ `diskmgmt.msc`.
     Launch(&'static str),
     Terminal { admin: bool },
+    /// Hộp thoại Run.
+    Run,
     Search,
     ShowDesktop,
     /// Mở tiếp menu tắt máy, đăng xuất.

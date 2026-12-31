@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN, SIGDN_NORMALDISPLAY,
     SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW, ShellExecuteW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::{icons, usage};
@@ -326,6 +326,12 @@ pub fn open_terminal(admin: bool) {
 }
 
 fn execute(path: &str, dir: Option<HSTRING>, verb: PCWSTR) {
+    // File Explorer, Cài đặt do một tiến trình có sẵn của Windows mở hộ; không nhường quyền thì cửa sổ
+    // của chúng hiện ra sau cửa sổ đang dùng. Phải nhường ngay, trước khi menu đóng xong và mất quyền đó.
+    // SAFETY: Lời gọi không giữ con trỏ nào; không có quyền để nhường thì Windows chỉ báo lỗi.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
     let target = HSTRING::from(path);
     // `PCWSTR` không chuyển được sang luồng khác; hai động từ dùng ở đây đều là chuỗi tĩnh.
     let verb = verb.0 as usize;

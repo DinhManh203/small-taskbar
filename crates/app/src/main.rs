@@ -924,6 +924,7 @@ fn start(retries: u32, early: bool) -> windows::core::Result<()> {
                     MenuAction::OpenUri(uri) => open_shell(&|| start_apps::open_settings(uri)),
                     MenuAction::Launch(path) => open_shell(&|| start_apps::launch(path)),
                     MenuAction::Terminal { admin } => open_shell(&|| start_apps::open_terminal(admin)),
+                    MenuAction::Run => open_shell(&shell_ui::open_run),
                     MenuAction::Search => {
                         if let Some(win) = win_cb.borrow().as_ref()
                             && win.toggle_start(true)

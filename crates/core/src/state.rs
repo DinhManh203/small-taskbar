@@ -435,7 +435,7 @@ impl AppState {
 
     /// Menu Win+X, cũng là menu chuột phải của nút Start: cùng thứ tự và phím chữ với menu của Windows.
     pub fn quick_links(&self) -> Vec<MenuItem> {
-        use MenuAction::{Launch, OpenUri, PowerMenu, Search, ShowDesktop, Terminal};
+        use MenuAction::{Launch, OpenUri, PowerMenu, Run, Search, ShowDesktop, Terminal};
         let mut items = keyed(&[
             ("Ứng dụng đã cài", 'P', false, OpenUri("ms-settings:appsfeatures")),
             ("Mobility Center", 'B', false, Launch("mblctr.exe")),
@@ -452,7 +452,7 @@ impl AppState {
             ("Cài đặt", 'N', false, OpenUri("ms-settings:")),
             ("File Explorer", 'E', false, Launch("explorer.exe")),
             ("Tìm kiếm", 'S', false, Search),
-            ("Run", 'R', false, Launch(RUN_DIALOG)),
+            ("Run", 'R', false, Run),
             ("Tắt máy hoặc đăng xuất...", 'U', true, PowerMenu),
             ("Màn hình nền", 'D', false, ShowDesktop),
         ]);
@@ -478,9 +478,6 @@ impl AppState {
         groups.iter().flat_map(window_items).collect()
     }
 }
-
-/// Hộp thoại Run là một mục của Shell, không phải một chương trình.
-const RUN_DIALOG: &str = "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}";
 
 /// Các mục có phím chữ chọn nhanh: nhãn, phím, có vạch ngăn phía trên, lệnh.
 fn keyed(list: &[(&str, char, bool, MenuAction)]) -> Vec<MenuItem> {

@@ -687,6 +687,12 @@ impl BarWindow {
         shown
     }
 
+    /// Như [`Self::show_menu_for`] nhưng gọi được từ ngoài cú bấm chuột (phím tắt, menu nối tiếp).
+    pub fn toggle_menu_for(&self, target: HitTarget, items: Vec<MenuItem>) {
+        self.state.close_menu();
+        self.show_menu_for(target, items);
+    }
+
     /// Mở menu thẳng hàng với một nút trên thanh; bấm lại nút đó sẽ đóng menu.
     pub fn show_menu_for(&self, target: HitTarget, items: Vec<MenuItem>) {
         let st = &self.state;

@@ -8,6 +8,7 @@ use crate::data::{MenuAction, MenuItem, QuickStatus, StatusSnapshot, SystemMetri
 use crate::gadgets::Gadget;
 use crate::groups::{AppArranger, AppGroup};
 use crate::layout::HitTarget;
+use crate::start::PowerKind;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppState {
@@ -361,6 +362,7 @@ impl AppState {
             checked,
             danger: action == MenuAction::Exit,
             separator_before,
+            key: None,
             action,
         };
         let move_to = if c.edge == Edge::Top { "Chuyển xuống mép dưới" } else { "Chuyển lên mép trên" };
@@ -408,6 +410,7 @@ impl AppState {
             checked: None,
             danger,
             separator_before,
+            key: None,
             action,
         };
         let new_window = MenuAction::AppNewInstance(main.hwnd);
@@ -430,10 +433,66 @@ impl AppState {
         items
     }
 
+    /// Menu Win+X, cũng là menu chuột phải của nút Start: cùng thứ tự và phím chữ với menu của Windows.
+    pub fn quick_links(&self) -> Vec<MenuItem> {
+        use MenuAction::{Launch, OpenUri, PowerMenu, Search, ShowDesktop, Terminal};
+        let mut items = keyed(&[
+            ("Ứng dụng đã cài", 'P', false, OpenUri("ms-settings:appsfeatures")),
+            ("Mobility Center", 'B', false, Launch("mblctr.exe")),
+            ("Nguồn và pin", 'O', false, OpenUri("ms-settings:powersleep")),
+            ("Event Viewer", 'V', false, Launch("eventvwr.msc")),
+            ("Thông tin hệ thống", 'Y', false, OpenUri("ms-settings:about")),
+            ("Device Manager", 'M', false, Launch("devmgmt.msc")),
+            ("Kết nối mạng", 'W', false, OpenUri("ms-settings:network-status")),
+            ("Disk Management", 'K', false, Launch("diskmgmt.msc")),
+            ("Computer Management", 'G', false, Launch("compmgmt.msc")),
+            ("Terminal", 'I', false, Terminal { admin: false }),
+            ("Terminal (quản trị)", 'A', false, Terminal { admin: true }),
+            ("Task Manager", 'T', true, Launch("taskmgr.exe")),
+            ("Cài đặt", 'N', false, OpenUri("ms-settings:")),
+            ("File Explorer", 'E', false, Launch("explorer.exe")),
+            ("Tìm kiếm", 'S', false, Search),
+            ("Run", 'R', false, Launch(RUN_DIALOG)),
+            ("Tắt máy hoặc đăng xuất...", 'U', true, PowerMenu),
+            ("Màn hình nền", 'D', false, ShowDesktop),
+        ]);
+        // Mobility Center chỉ chạy được trên máy xách tay.
+        if self.status.battery.is_none() {
+            items.retain(|m| m.action != Launch("mblctr.exe"));
+        }
+        items
+    }
+
+    pub fn power_menu() -> Vec<MenuItem> {
+        use MenuAction::{Power, SignOut};
+        keyed(&[
+            ("Đăng xuất", 'I', false, SignOut),
+            ("Ngủ", 'S', false, Power(PowerKind::Sleep)),
+            ("Tắt máy", 'U', false, Power(PowerKind::Shutdown)),
+            ("Khởi động lại", 'R', false, Power(PowerKind::Restart)),
+        ])
+    }
+
     /// Danh sách chọn cửa sổ cho một nhóm (bấm trái) hoặc cho các nhóm bị tràn (`+N`).
     pub fn window_menu(groups: &[AppGroup]) -> Vec<MenuItem> {
         groups.iter().flat_map(window_items).collect()
     }
+}
+
+/// Hộp thoại Run là một mục của Shell, không phải một chương trình.
+const RUN_DIALOG: &str = "shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}";
+
+/// Các mục có phím chữ chọn nhanh: nhãn, phím, có vạch ngăn phía trên, lệnh.
+fn keyed(list: &[(&str, char, bool, MenuAction)]) -> Vec<MenuItem> {
+    let item = |&(label, key, separator_before, action): &(&str, char, bool, MenuAction)| MenuItem {
+        label: label.into(),
+        checked: None,
+        danger: false,
+        separator_before,
+        key: Some(key),
+        action,
+    };
+    list.iter().map(item).collect()
 }
 
 /// Mục đầu mở bảng gốc của Windows, các mục sau mở trang cài đặt.
@@ -443,6 +502,7 @@ fn links(list: &[(&str, &'static str)]) -> Vec<MenuItem> {
         checked: None,
         danger: false,
         separator_before: i == 1,
+        key: None,
         action: MenuAction::OpenUri(uri),
     };
     list.iter().enumerate().map(item).collect()
@@ -454,6 +514,7 @@ fn window_items(group: &AppGroup) -> impl Iterator<Item = MenuItem> + '_ {
         checked: Some(w.active),
         danger: false,
         separator_before: false,
+        key: None,
         action: MenuAction::AppActivate(w.hwnd),
     })
 }
@@ -579,5 +640,23 @@ mod tests {
 
         st.on(Action::SetGadgets(Vec::new()), true);
         assert_eq!(shown(&st), [1, 2]);
+    }
+
+    #[test]
+    fn quick_links_have_distinct_keys() {
+        let mut st = AppState::new(Config::default(), sample(10, 0), true);
+        st.status.battery = None;
+        let has = |items: &[MenuItem], a| items.iter().any(|m| m.action == a);
+        assert!(!has(&st.quick_links(), MenuAction::Launch("mblctr.exe")));
+        st.status.battery = Some(crate::data::BatteryStatus { percent: 50, charging: false, plugged: false });
+        assert!(has(&st.quick_links(), MenuAction::Launch("mblctr.exe")));
+        for items in [st.quick_links(), AppState::power_menu()] {
+            let mut keys: Vec<char> = items.iter().filter_map(|m| m.key).collect();
+            assert_eq!(keys.len(), items.len());
+            assert!(keys.iter().all(char::is_ascii_uppercase));
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), items.len());
+        }
     }
 }

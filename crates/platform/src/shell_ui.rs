@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_F24, VK_LWIN, VK_X};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_ESCAPE, VK_F24, VK_LWIN};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetForegroundWindow, GetWindowRect, PostMessageW, SC_TASKLIST, WM_SYSCOMMAND,
 };
@@ -115,11 +115,6 @@ pub fn search_is_foreground() -> bool {
 
 pub fn open_notifications() {
     start_apps::launch(NOTIFICATIONS_URI);
-}
-
-/// Menu `Win+X` của nút Start.
-pub fn open_quick_links() {
-    apps::press_keys(&[VK_LWIN, VK_X]);
 }
 
 pub(crate) fn class_of(hwnd: HWND) -> String {

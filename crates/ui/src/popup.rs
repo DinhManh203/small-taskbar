@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Gdi::{HBRUSH, ScreenToClient};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
@@ -43,6 +45,8 @@ const MENU_MAX_W: f32 = 340.0;
 /// Lề trái (chừa dấu chọn) cộng lề phải quanh nhãn.
 const LABEL_X: f32 = 28.0;
 const LABEL_INSET: f32 = LABEL_X + 14.0;
+/// Chỗ cho phím chữ chọn nhanh ở mép phải.
+const KEY_W: f32 = 26.0;
 const ITEM_H: f32 = 30.0;
 const SEP_H: f32 = 9.0;
 const PAD: f32 = 5.0;
@@ -329,7 +333,8 @@ impl PopupMenu {
             .iter()
             .map(|it| self.state.text.measure_width(&it.label, &self.state.text.menu_fmt, MENU_MAX_W))
             .fold(0.0, f32::max);
-        let menu_w = (label_w.ceil() + LABEL_INSET).clamp(MENU_MIN_W, MENU_MAX_W);
+        let key_w = if items.iter().any(|it| it.key.is_some()) { KEY_W } else { 0.0 };
+        let menu_w = (label_w.ceil() + LABEL_INSET + key_w).clamp(MENU_MIN_W, MENU_MAX_W);
         self.state.width.set(menu_w);
         let phys_w = (menu_w * scale).round().max(1.0) as i32;
         let room = if above { anchor_y - mon.1 - 4 } else { mon.1 + mon.3 - 4 - anchor_y };
@@ -426,6 +431,42 @@ impl MenuState {
         }
     }
 
+    fn pick(&self, hwnd: HWND, index: Option<usize>) {
+        let action = index.and_then(|i| self.items.borrow().get(i).map(|m| m.action));
+        self.hide(hwnd);
+        if let Some(a) = action {
+            (self.on_pick)(a);
+        }
+    }
+
+    /// Phím mũi tên, Home, End chọn mục; Enter hoặc phím chữ của mục thì chạy nó.
+    fn on_key(&self, hwnd: HWND, vk: VIRTUAL_KEY) {
+        let count = self.items.borrow().len();
+        let now = self.hovered.get();
+        let next = match vk {
+            _ if count == 0 => return,
+            VK_ESCAPE => return self.hide(hwnd),
+            VK_RETURN if now.is_some() => return self.pick(hwnd, now),
+            VK_DOWN => now.map_or(0, |i| (i + 1) % count),
+            VK_UP => now.map_or(count - 1, |i| (i + count - 1) % count),
+            VK_HOME => 0,
+            VK_END => count - 1,
+            _ => {
+                let key = char::from_u32(u32::from(vk.0));
+                let at = self.items.borrow().iter().position(|m| m.key.is_some() && m.key == key);
+                if at.is_some() {
+                    self.pick(hwnd, at);
+                }
+                return;
+            }
+        };
+        self.hovered.set(Some(next));
+        let (top, h) = self.rects.borrow()[next];
+        let (seen, room) = (self.scroll.get(), self.height.get());
+        self.scroll_by((top - PAD - seen).min(0.0) + (top + h + PAD - seen - room).max(0.0));
+        self.paint();
+    }
+
     fn scroll_by(&self, by: f32) {
         let full = self.rects.borrow().last().map_or(0.0, |&(t, h)| t + h + PAD);
         // Bỏ phần lẻ do làm tròn điểm ảnh để menu vừa màn hình không nhúc nhích.
@@ -450,13 +491,14 @@ impl MenuState {
         let menu_w = self.width.get();
 
         let _ = self.painter.repaint(&surface, scale, |rt| {
-            let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(red_b), Some(acc_b)) = (
+            let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(red_b), Some(acc_b), Some(key_b)) = (
                 solid(rt, pal.popup_bg),
                 solid(rt, pal.hover),
                 solid(rt, pal.divider),
                 solid(rt, pal.text),
                 solid(rt, Color::rgb(0xFF7B72)),
                 solid(rt, pal.accent),
+                solid(rt, pal.muted),
             ) else {
                 return;
             };
@@ -515,7 +557,12 @@ impl MenuState {
                     } else {
                         &txt_b
                     };
-                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, menu_w - LABEL_INSET, h, false) {
+                    let key_w = if item.key.is_some() { KEY_W } else { 0.0 };
+                    if let Some(key) = item.key {
+                        let at = (menu_w - KEY_W, top, KEY_W, h);
+                        self.text.draw(rt, key.encode_utf8(&mut [0; 4]), &self.text.menu_fmt, at, &key_b);
+                    }
+                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, menu_w - LABEL_INSET - key_w, h, false) {
                         rt.DrawTextLayout(
                             Vector2 { x: LABEL_X, y: top },
                             &layout,
@@ -586,9 +633,8 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             st.paint();
             LRESULT(0)
         }
-        WM_KEYDOWN if wp.0 == 0x1B => {
-            // Esc
-            st.hide(hwnd);
+        WM_KEYDOWN if st.shown.get() => {
+            st.on_key(hwnd, VIRTUAL_KEY(wp.0 as u16));
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -630,13 +676,7 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_LBUTTONUP => {
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            let action = st
-                .hit(y)
-                .and_then(|i| st.items.borrow().get(i).map(|m| m.action));
-            st.hide(hwnd);
-            if let Some(a) = action {
-                (st.on_pick)(a);
-            }
+            st.pick(hwnd, st.hit(y));
             LRESULT(0)
         }
         // SAFETY: Chuyển tiếp mặc định.

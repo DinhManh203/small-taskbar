@@ -21,7 +21,8 @@ SmallTaskbar ẩn cửa sổ taskbar của Explorer (`Shell_TrayWnd`) để thay
 
 - **Nút mới:** Tìm kiếm cạnh Start, chuông thông báo cạnh đồng hồ. Chuông mở bảng thông báo riêng của thanh (gom theo ứng dụng, xoá từng cái, từng ứng dụng hoặc tất cả) và hiện số chưa xem; đồng hồ mở lịch, có nút đổi tháng. Windows không cho đọc thông báo thì chuông mở bảng gốc. Nút Task View đã làm rồi bỏ theo yêu cầu; mở bằng Win+Tab.
 - **Phím Windows** và nút Start đều mở Start gọn của SmallTaskbar. Ô tài khoản ở chân Start hiện tên và ảnh Windows, nhấn vào có Cài đặt tài khoản, Khoá, Đăng xuất.
-- **Chuột phải:** Start mở menu Win+X. Mạng, âm lượng, pin có Quick Settings gốc và các trang cài đặt. Đồng hồ và chuông có Trung tâm thông báo của Windows, ngày giờ, cài đặt thông báo.
+- **Win+X** và chuột phải vào Start mở menu riêng của thanh, đủ mục và phím chữ như menu của Windows. Menu gốc bám theo nút Start của taskbar đang ẩn nên hiện lệch chỗ và đè lên thanh.
+- **Chuột phải:** Mạng, âm lượng, pin có Quick Settings gốc và các trang cài đặt. Đồng hồ và chuông có Trung tâm thông báo của Windows, ngày giờ, cài đặt thông báo.
 - **Focus:** khi taskbar ẩn giữ focus mà không mở menu nào, thanh trả focus cho cửa sổ dùng trước đó.
 - **Nút Tìm kiếm và phím Win+S** mở bảng của SmallTaskbar. Bảng tự tìm ứng dụng (kể cả bản không cài đặt và lối tắt trên Desktop), cài đặt Windows, tệp và thư mục (tên và nội dung, đọc từ kho chỉ mục của Windows), và có dòng tìm trên web. Không còn chuyển sang bảng tìm kiếm gốc.
 - **Tìm kiếm gốc** (chỉ khi người dùng tự mở và đã tắt phím tắt của thanh): dock mở khoảng trống đúng bằng ô gõ, nằm giữa Start và các ứng dụng như taskbar thật.
@@ -30,7 +31,7 @@ SmallTaskbar ẩn cửa sổ taskbar của Explorer (`Shell_TrayWnd`) để thay
 - **Góc bo bị răng cưa:** vùng cắt của Windows không khử răng cưa. Góc giờ do lớp vẽ tự bo, vùng cắt chỉ còn là hình chữ nhật quanh từng cụm.
 - **Task View, Alt+Tab** không còn bị tính là toàn màn hình.
 
-Lệnh mở bảng gốc dùng `ms-actioncenter:` và `SC_TASKLIST`. Menu Win+X dùng phím tắt Win+X. Không ghi thêm Registry, không thay hay xoá thành phần Shell.
+Lệnh mở bảng gốc dùng `ms-actioncenter:` và `SC_TASKLIST`. Không ghi thêm Registry, không thay hay xoá thành phần Shell.
 
 Công tắc mới trong menu chuột phải của thanh: "Nút Tìm kiếm, Thông báo".
 
@@ -100,6 +101,8 @@ Mỗi thiết bị BatteryHub đo được có một thẻ cạnh CPU và RAM. T
 | Bảng thông báo riêng: đọc, gom nhóm, cuộn, số trên chuông, xoá một cái và cả nhóm (đối chiếu lại với Windows); lịch đổi tháng | Đạt, thử bằng thông báo tự gửi và xem ảnh chụp |
 | Nút "Xoá tất cả", phím Win+N bấm thật, danh sách trống | **Chưa thử**, để không xoá thông báo thật của người dùng; phần mở bảng của Win+N đạt khi giả lập |
 | Trả focus sau Win+X, Win+B, Win+T | Đạt |
+| Menu Win+X của thanh (giả lập): vị trí, bấm lại để đóng, Esc, mũi tên, phím chữ; mở Run, Terminal, File Explorer, Tìm kiếm | Đạt |
+| Win+X bấm thật; Terminal (quản trị), Task Manager và các công cụ quản trị từ menu này; Ngủ, Tắt máy, Khởi động lại, Đăng xuất | **Chưa thử** |
 | Task View (Win+Tab) không làm thanh tụt lớp | Đạt |
 | Bấm thẻ pin để mở BatteryHub | Đạt |
 | Chuyển thanh giữa mép trên và mép dưới (4 lần) | Đạt sau khi sửa: cửa sổ phóng to theo đúng mép mới sau khoảng nửa giây |

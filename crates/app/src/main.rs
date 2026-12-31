@@ -857,7 +857,10 @@ fn start(retries: u32, early: bool) -> windows::core::Result<()> {
                 None
             }
             BarEvent::RightClick { target: HitTarget::Start, .. } => {
-                open_shell(&shell_ui::open_quick_links);
+                let items = st_cb.borrow().quick_links();
+                if let Some(win) = win_cb.borrow().as_ref() {
+                    win.toggle_menu_for(HitTarget::Start, items);
+                }
                 None
             }
             BarEvent::RightClick {
@@ -919,6 +922,23 @@ fn start(retries: u32, early: bool) -> windows::core::Result<()> {
                         std::thread::spawn(autostart::sync_logon_task);
                     }
                     MenuAction::OpenUri(uri) => open_shell(&|| start_apps::open_settings(uri)),
+                    MenuAction::Launch(path) => open_shell(&|| start_apps::launch(path)),
+                    MenuAction::Terminal { admin } => open_shell(&|| start_apps::open_terminal(admin)),
+                    MenuAction::Search => {
+                        if let Some(win) = win_cb.borrow().as_ref()
+                            && win.toggle_start(true)
+                        {
+                            scan_start_apps(&scanned_cb, hwnd_cb.get(), st_cb.borrow().config.start_all_apps);
+                        }
+                    }
+                    MenuAction::ShowDesktop => apps::show_desktop(),
+                    MenuAction::PowerMenu => {
+                        if let Some(win) = win_cb.borrow().as_ref() {
+                            win.toggle_menu_for(HitTarget::Start, AppState::power_menu());
+                        }
+                    }
+                    MenuAction::Power(kind) => start_apps::run_power(kind),
+                    MenuAction::SignOut => start_apps::sign_out(),
                     MenuAction::OpenConfig => config_file::open_in_editor(),
                     MenuAction::ReloadConfig => {
                         if let Some(cfg) = config_file::load_or_create() {
@@ -1102,6 +1122,12 @@ fn start(retries: u32, early: bool) -> windows::core::Result<()> {
             true
         } else if msg == hotkeys::WM_APP_START_KEY && wp == 2 {
             raw_toggle_notices();
+            true
+        } else if msg == hotkeys::WM_APP_START_KEY && wp == hotkeys::QUICK_LINKS {
+            let items = raw_state.borrow().quick_links();
+            if let Some(win) = raw_win.borrow().as_ref() {
+                win.toggle_menu_for(HitTarget::Start, items);
+            }
             true
         } else if msg == hotkeys::WM_APP_START_KEY {
             let finder = wp == 1;

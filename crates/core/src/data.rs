@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+use crate::start::PowerKind;
+
 /// Ảnh BGRA 32-bit nhân sẵn alpha.
 #[derive(Clone, Debug)]
 pub struct IconBitmap {
@@ -159,6 +161,16 @@ pub enum MenuAction {
     ToggleBorder,
     ToggleSeconds,
     ToggleShellButtons,
+    // Menu Win+X
+    /// Mở một chương trình của Windows, ví dụ `diskmgmt.msc`.
+    Launch(&'static str),
+    Terminal { admin: bool },
+    Search,
+    ShowDesktop,
+    /// Mở tiếp menu tắt máy, đăng xuất.
+    PowerMenu,
+    Power(PowerKind),
+    SignOut,
     /// Mở một địa chỉ của Windows, ví dụ `ms-settings:sound`.
     OpenUri(&'static str),
     OpenConfig,
@@ -172,5 +184,7 @@ pub struct MenuItem {
     pub checked: Option<bool>,
     pub danger: bool,
     pub separator_before: bool,
+    /// Phím chữ chọn nhanh mục này, hiện mờ ở mép phải.
+    pub key: Option<char>,
     pub action: MenuAction,
 }

@@ -1,6 +1,6 @@
 //! Hook phím tắt toàn cục nhẹ:
 //! - Phím **Win đơn** mở Start Menu riêng của SmallTaskbar.
-//! - `Win+S` mở bảng tìm kiếm của SmallTaskbar.
+//! - `Win+S` mở bảng tìm kiếm của SmallTaskbar, `Win+X` mở menu của nút Start.
 //! - Mọi tổ hợp `Win+E`, `Win+R`, `Win+D`, `Win+L`, `Win+Shift+S`, ... đi qua nguyên vẹn.
 //! - Hỗ trợ `Win+1..9` khi taskbar Windows đang ẩn.
 //!
@@ -18,7 +18,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOD_NOREPEAT, MOD_WIN,
-    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_N, VK_RWIN, VK_S, VK_SHIFT,
+    RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_N, VK_RWIN, VK_S, VK_SHIFT, VK_X,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::apps;
 
 pub const WM_APP_HOTKEY: u32 = WM_APP + 3;
-/// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm), 2 là `Win+N` (Thông báo).
+/// `wParam`: 0 là phím Win đơn (Start), 1 là `Win+S` (Tìm kiếm), 2 là `Win+N` (Thông báo), 3 là `Win+X`.
 pub const WM_APP_START_KEY: u32 = WM_APP + 5;
 
 /// Phím chưa có chức năng (giống Pilune): chèn để Windows coi như đã bấm tổ hợp và không mở Start gốc.
@@ -42,7 +42,9 @@ static SEARCH_KEY: AtomicBool = AtomicBool::new(false);
 /// Phím chữ của `Win+S`, `Win+N` còn đang giữ: bỏ qua các lần lặp để bảng không đóng mở liên tục.
 static LETTER_HELD: AtomicU32 = AtomicU32::new(0);
 /// Các tổ hợp mở bảng của thanh, kèm `wparam` gửi theo `WM_APP_START_KEY`.
-const PANEL_KEYS: [(VIRTUAL_KEY, usize); 2] = [(VK_S, 1), (VK_N, 2)];
+const PANEL_KEYS: [(VIRTUAL_KEY, usize); 3] = [(VK_S, 1), (VK_N, 2), (VK_X, QUICK_LINKS)];
+/// Menu `Win+X` gốc bám theo nút Start của taskbar đang ẩn nên luôn được thay, không theo cấu hình.
+pub const QUICK_LINKS: usize = 3;
 static THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Phím Win đang giữ và còn là bấm đơn hay không. Giữ lâu vẫn tính, như Windows.
 static WIN_TAP: Mutex<Option<(u32, bool)>> = Mutex::new(None);
@@ -287,8 +289,8 @@ unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM)
                 }
             }
             // `Win+Shift+S` (chụp màn hình) và các tổ hợp khác vẫn là của Windows.
-            if SEARCH_KEY.load(Ordering::Acquire)
-                && let Some((_, panel)) = PANEL_KEYS.into_iter().find(|(k, _)| u32::from(k.0) == kbd.vkCode)
+            if let Some((_, panel)) = PANEL_KEYS.into_iter().find(|(k, _)| u32::from(k.0) == kbd.vkCode)
+                && (panel == QUICK_LINKS || SEARCH_KEY.load(Ordering::Acquire))
                 && win_down()
                 && plain()
             {

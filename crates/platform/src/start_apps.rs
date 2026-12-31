@@ -310,15 +310,31 @@ pub fn scan_start_apps(all: bool, sizes: (u32, u32), publish: impl Fn(Vec<StartA
 }
 
 pub fn launch(path: &str) {
-    let target = HSTRING::from(path);
     // Chương trình không cài đặt thường đọc file cạnh nó nên chạy ngay trong thư mục của nó.
     let dir = Path::new(path).parent().filter(|d| d.is_absolute()).map(|d| HSTRING::from(d.as_os_str()));
+    execute(path, dir, w!("open"));
+}
+
+/// Mở Windows Terminal, hoặc PowerShell trên máy không có nó. `admin` thì Windows tự hỏi xác nhận (UAC).
+pub fn open_terminal(admin: bool) {
+    let env = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    // `wt.exe` ở đây là một bí danh: `exists` đi theo nó và luôn báo không có.
+    let alias = env("LOCALAPPDATA").map(|d| d.join(r"Microsoft\WindowsApps\wt.exe"));
+    let has_terminal = alias.is_some_and(|p| p.symlink_metadata().is_ok());
+    let home = env("USERPROFILE").map(|d| HSTRING::from(d.as_os_str()));
+    execute(if has_terminal { "wt.exe" } else { "powershell.exe" }, home, if admin { w!("runas") } else { w!("open") });
+}
+
+fn execute(path: &str, dir: Option<HSTRING>, verb: PCWSTR) {
+    let target = HSTRING::from(path);
+    // `PCWSTR` không chuyển được sang luồng khác; hai động từ dùng ở đây đều là chuỗi tĩnh.
+    let verb = verb.0 as usize;
     // Hộp thoại hỏi quyền hay ổ mạng chậm có thể giữ lời gọi rất lâu, không được làm đứng thanh.
     std::thread::spawn(move || {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC,
-            lpVerb: w!("open"),
+            lpVerb: PCWSTR(verb as *const u16),
             lpFile: PCWSTR(target.as_ptr()),
             lpDirectory: dir.as_ref().map_or(PCWSTR::null(), |d| PCWSTR(d.as_ptr())),
             nShow: SW_SHOWNORMAL.0,

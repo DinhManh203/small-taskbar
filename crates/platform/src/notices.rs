@@ -1,11 +1,12 @@
 //! Đọc và xoá thông báo trong trung tâm thông báo của Windows, ở một luồng riêng.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 use taskbar_core::data::Pic;
-use taskbar_core::notices::{Notice, NoticeCommand, NoticeList};
+use taskbar_core::notices::{Notice, NoticeCommand, NoticeList, Removing};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{UserNotificationListener, UserNotificationListenerAccessStatus};
 use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds, UserNotification};
@@ -25,11 +26,19 @@ enum Job {
 
 pub struct NoticeWorker {
     queue: Sender<Job>,
+    sent: Cell<u64>,
+}
+
+/// Danh sách vừa đọc và số lệnh xoá đã làm trước khi đọc.
+pub struct Answer {
+    pub list: NoticeList,
+    done: u64,
 }
 
 impl NoticeWorker {
-    /// `answer` được gọi trên luồng riêng, chỉ khi danh sách có đổi. `icon_px` là cỡ icon.
-    pub fn start(icon_px: u32, answer: impl Fn(NoticeList) + Send + 'static) -> Self {
+    /// `answer` được gọi trên luồng riêng, chỉ khi danh sách có đổi hoặc vừa làm xong một lệnh. `icon_px`
+    /// là cỡ icon.
+    pub fn start(icon_px: u32, answer: impl Fn(Answer) + Send + 'static) -> Self {
         let (queue, jobs) = channel();
         let ring = queue.clone();
         std::thread::spawn(move || {
@@ -38,32 +47,60 @@ impl NoticeWorker {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let Ok(listener) = UserNotificationListener::Current() else {
-                return answer(None);
+                return answer(Answer { list: None, done: 0 });
             };
             let _ = listener.NotificationChanged(&TypedEventHandler::new(move |_, _| {
                 let _ = ring.send(Job::Look);
                 Ok(())
             }));
-            let mut icons = HashMap::new();
+            let mut reader = Reader { listener, icon_px, icons: HashMap::new(), known: HashMap::new() };
+            let mut removing = Removing::default();
+            let mut seen = Vec::new();
             let mut last: Option<NoticeList> = None;
+            let mut done = 0;
             loop {
-                let list = read(&listener, icon_px, &mut icons);
+                let list = reader.read().map(|all| {
+                    seen = all;
+                    removing.filter(&seen)
+                });
                 if last.as_ref() != Some(&list) {
-                    answer(list.clone());
+                    answer(Answer { list: list.clone(), done });
                     last = Some(list);
                 }
-                match jobs.recv_timeout(POLL) {
-                    Ok(Job::Do(command)) => run(&listener, &command),
-                    Ok(Job::Look) | Err(RecvTimeoutError::Timeout) => {}
+                let mut next = match jobs.recv_timeout(POLL) {
+                    Ok(job) => Some(job),
+                    Err(RecvTimeoutError::Timeout) => {
+                        reader.remove(&removing.overdue());
+                        None
+                    }
                     Err(RecvTimeoutError::Disconnected) => return,
+                };
+                // Bấm xoá liên tiếp thì làm hết rồi mới đọc lại một lần.
+                while let Some(job) = next {
+                    match job {
+                        Job::Look => reader.stale(),
+                        Job::Do(command) => {
+                            removing.add(&command, &seen);
+                            reader.run(&command);
+                            done += 1;
+                            last = None;
+                        }
+                    }
+                    next = jobs.try_recv().ok();
                 }
             }
         });
-        Self { queue }
+        Self { queue, sent: Cell::new(0) }
     }
 
     pub fn send(&self, command: NoticeCommand) {
+        self.sent.set(self.sent.get() + 1);
         let _ = self.queue.send(Job::Do(command));
+    }
+
+    /// `answer` đã tính tới mọi lệnh xoá đã gửi; nếu chưa thì bỏ qua, danh sách đúng sẽ tới ngay sau.
+    pub fn is_current(&self, answer: &Answer) -> bool {
+        answer.done == self.sent.get()
     }
 
     /// Đọc lại ngay, khi bảng vừa mở.
@@ -72,33 +109,64 @@ impl NoticeWorker {
     }
 }
 
-fn run(listener: &UserNotificationListener, command: &NoticeCommand) {
-    let ids = match command {
-        NoticeCommand::Clear => {
-            let _ = listener.ClearNotifications();
-            return;
+struct Reader {
+    listener: UserNotificationListener,
+    icon_px: u32,
+    icons: HashMap<String, Option<Pic>>,
+    /// Thông báo đã phân tích, theo mã và lúc gửi: phân tích lại từng cái tốn khoảng 7 ms.
+    known: HashMap<(u32, i64), Notice>,
+}
+
+impl Reader {
+    fn run(&self, command: &NoticeCommand) {
+        match command {
+            NoticeCommand::Clear => {
+                let _ = self.listener.ClearNotifications();
+            }
+            NoticeCommand::Open { id, .. } => self.remove(&[*id]),
+            NoticeCommand::Remove(ids) => self.remove(ids),
         }
-        NoticeCommand::Open { id, .. } => std::slice::from_ref(id),
-        NoticeCommand::Remove(ids) => ids,
-    };
-    for id in ids {
-        let _ = listener.RemoveNotification(*id);
+    }
+
+    fn remove(&self, ids: &[u32]) {
+        for id in ids {
+            let _ = self.listener.RemoveNotification(*id);
+        }
+    }
+
+    /// Phân tích lại tất cả ở lần đọc sau, vì ứng dụng có thể sửa nội dung thông báo cũ.
+    fn stale(&mut self) {
+        self.known.clear();
+    }
+
+    /// Mới nhất đứng trước.
+    fn read(&mut self) -> NoticeList {
+        if self.listener.GetAccessStatus().ok()? == UserNotificationListenerAccessStatus::Denied {
+            return None;
+        }
+        let found = self.listener.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
+        let mut old = std::mem::take(&mut self.known);
+        for n in found {
+            let Ok(key) = key(&n) else {
+                continue;
+            };
+            let parsed = old.remove(&key).or_else(|| notice(&n, key, self.icon_px, &mut self.icons).ok());
+            self.known.extend(parsed.map(|n| (key, n)));
+        }
+        let mut list: Vec<Notice> = self.known.values().cloned().collect();
+        list.sort_by_key(|n| std::cmp::Reverse((n.at, n.id)));
+        Some(list)
     }
 }
 
-/// Mới nhất đứng trước.
-fn read(listener: &UserNotificationListener, icon_px: u32, icons: &mut HashMap<String, Option<Pic>>) -> NoticeList {
-    if listener.GetAccessStatus().ok()? == UserNotificationListenerAccessStatus::Denied {
-        return None;
-    }
-    let found = listener.GetNotificationsAsync(NotificationKinds::Toast).ok()?.join().ok()?;
-    let mut list: Vec<Notice> = found.into_iter().filter_map(|n| notice(&n, icon_px, icons).ok()).collect();
-    list.sort_by_key(|n| std::cmp::Reverse((n.at, n.id)));
-    Some(list)
+/// Mã và lúc gửi (giây Unix).
+fn key(n: &UserNotification) -> windows::core::Result<(u32, i64)> {
+    Ok((n.Id()?, n.CreationTime()?.universal_time / 10_000_000 - EPOCH_GAP))
 }
 
 fn notice(
     n: &UserNotification,
+    (id, at): (u32, i64),
     icon_px: u32,
     icons: &mut HashMap<String, Option<Pic>>,
 ) -> windows::core::Result<Notice> {
@@ -120,8 +188,7 @@ fn notice(
         let load = || icons::path_icon_pair(&format!(r"shell:AppsFolder\{app_id}"), (icon_px, icon_px)).0;
         icons.entry(app_id.clone()).or_insert_with(load).clone()
     };
-    let at = n.CreationTime()?.universal_time / 10_000_000 - EPOCH_GAP;
-    Ok(Notice { id: n.Id()?, app, app_id, icon, title, body, at })
+    Ok(Notice { id, app, app_id, icon, title, body, at })
 }
 
 #[cfg(test)]
@@ -134,13 +201,39 @@ mod tests {
     #[ignore = "phụ thuộc thông báo đang có trên máy"]
     fn reads_notices() {
         let (tx, rx) = channel();
-        let _worker = NoticeWorker::start(16, move |list| {
-            let _ = tx.send(list);
+        let _worker = NoticeWorker::start(16, move |answer| {
+            let _ = tx.send(answer.list);
         });
         let list = rx.recv_timeout(Duration::from_secs(5)).unwrap().expect("Windows phải cho đọc");
         for n in &list {
             let (title, body) = (n.title.chars().count(), n.body.chars().count());
             println!("{} | {} | icon {} | chữ {title}+{body} | {}s", n.app, n.app_id, n.icon.is_some(), unix_now() - n.at);
         }
+    }
+
+    /// Chỉ xoá thông báo PowerShell gửi trong lúc thử; gửi sẵn vài cái rồi mới chạy.
+    #[test]
+    #[ignore = "cần thông báo thử của PowerShell đang có trên máy"]
+    fn removed_notices_do_not_come_back() {
+        let (tx, rx) = channel();
+        let worker = NoticeWorker::start(16, move |answer| {
+            let _ = tx.send(answer);
+        });
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap().list.expect("Windows phải cho đọc");
+        let mine: Vec<u32> = first.iter().filter(|n| n.app_id.contains("powershell.exe")).map(|n| n.id).collect();
+        assert!(mine.len() > 2);
+        let mut gone = Vec::new();
+        for id in &mine {
+            worker.send(NoticeCommand::Remove(vec![*id]));
+            gone.push(*id);
+            std::thread::sleep(Duration::from_millis(120));
+            for answer in rx.try_iter().filter(|a| worker.is_current(a)) {
+                assert!(answer.list.unwrap().iter().all(|n| !gone.contains(&n.id)));
+            }
+        }
+        std::thread::sleep(POLL * 2);
+        let late: Vec<Answer> = rx.try_iter().collect();
+        assert!(late.iter().all(|a| a.list.as_ref().unwrap().iter().all(|n| !gone.contains(&n.id))));
+        println!("đã xoá {}, còn lại {}", gone.len(), first.len() - gone.len());
     }
 }

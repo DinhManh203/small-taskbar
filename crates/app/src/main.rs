@@ -25,7 +25,7 @@ use taskbar_platform::batteryhub::BatteryHub;
 use taskbar_platform::display::MonitorRect;
 use taskbar_platform::file_search::FileSearch;
 use taskbar_platform::hotkeys::{self, Hotkeys};
-use taskbar_platform::notices::NoticeWorker;
+use taskbar_platform::notices::{Answer, NoticeWorker};
 use taskbar_platform::icons::IconCache;
 use taskbar_platform::pages::PageWorker;
 use taskbar_platform::tray::{self, TrayHost};
@@ -101,7 +101,7 @@ enum RadioTask {
 /// Thông báo của Windows: luồng đọc, danh sách mới nhất và mốc đã xem.
 #[derive(Default)]
 struct NoticeHub {
-    slot: Arc<Mutex<Option<NoticeList>>>,
+    slot: Arc<Mutex<Option<Answer>>>,
     worker: std::cell::OnceCell<NoticeWorker>,
     list: RefCell<Vec<Notice>>,
     denied: Cell<bool>,
@@ -113,9 +113,9 @@ impl NoticeHub {
         self.seen.set(config_file::load_notices_seen());
         let slot = Arc::clone(&self.slot);
         self.worker.get_or_init(|| {
-            NoticeWorker::start(icon_px(16.0), move |list| {
+            NoticeWorker::start(icon_px(16.0), move |answer| {
                 if let Ok(mut g) = slot.lock() {
-                    *g = Some(list);
+                    *g = Some(answer);
                 }
                 // SAFETY: `PostMessageW` an toàn từ luồng khác; cửa sổ đã đóng thì Windows bỏ qua.
                 unsafe {
@@ -128,7 +128,12 @@ impl NoticeHub {
 
     /// Nhận danh sách vừa đọc xong, trả về để đưa lên bảng.
     fn take(&self) -> Option<NoticeList> {
-        let list = self.slot.lock().ok()?.take()?;
+        let answer = self.slot.lock().ok()?.take()?;
+        // Đọc trước khi người dùng bấm xoá: đưa lên bảng thì thông báo vừa xoá hiện lại.
+        if !self.worker.get().is_some_and(|w| w.is_current(&answer)) {
+            return None;
+        }
+        let list = answer.list;
         self.denied.set(list.is_none());
         self.list.replace(list.clone().unwrap_or_default());
         Some(list)

@@ -36,6 +36,57 @@ pub enum NoticeCommand {
     Clear,
 }
 
+/// Thông báo đã bảo Windows xoá. Windows nhận lệnh rồi mới xoá sau một lúc, trong lúc đó vẫn trả chúng về
+/// trong danh sách, nên phải tự giấu đi cho tới khi chúng biến mất thật.
+#[derive(Debug, Default)]
+pub struct Removing(Vec<Removal>);
+
+#[derive(Debug)]
+struct Removal {
+    /// Kèm lúc gửi, phòng khi Windows dùng lại mã cho thông báo khác.
+    key: (u32, i64),
+    tries: u8,
+}
+
+/// Số lần nhắc lại một lệnh xoá mà Windows chưa làm.
+const REMOVE_TRIES: u8 = 3;
+
+impl Removing {
+    /// Ghi nhận `command` trên danh sách `seen` Windows trả về gần nhất.
+    pub fn add(&mut self, command: &NoticeCommand, seen: &[Notice]) {
+        let gone = |n: &&Notice| match command {
+            NoticeCommand::Clear => true,
+            NoticeCommand::Open { id, .. } => n.id == *id,
+            NoticeCommand::Remove(ids) => ids.contains(&n.id),
+        };
+        for key in seen.iter().filter(gone).map(|n| (n.id, n.at)) {
+            if !self.holds(key) {
+                self.0.push(Removal { key, tries: 0 });
+            }
+        }
+    }
+
+    fn holds(&self, key: (u32, i64)) -> bool {
+        self.0.iter().any(|r| r.key == key)
+    }
+
+    /// Phần của `seen` chưa bị xoá; quên những thông báo đã biến mất thật.
+    pub fn filter(&mut self, seen: &[Notice]) -> Vec<Notice> {
+        self.0.retain(|r| seen.iter().any(|n| (n.id, n.at) == r.key));
+        seen.iter().filter(|n| !self.holds((n.id, n.at))).cloned().collect()
+    }
+
+    /// Mã của những thông báo Windows vẫn chưa xoá, để nhắc lại; mỗi cái chỉ nhắc vài lần.
+    pub fn overdue(&mut self) -> Vec<u32> {
+        let late = self.0.iter_mut().filter(|r| r.tries < REMOVE_TRIES);
+        late.map(|r| {
+            r.tries += 1;
+            r.key.0
+        })
+        .collect()
+    }
+}
+
 pub fn unix_now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
@@ -218,5 +269,36 @@ mod tests {
         // 01/02/2027 là Thứ Hai, 01/02/2026 là Chủ nhật.
         assert_eq!(dec.step(2).cells().next(), Some((1, true)));
         assert_eq!(dec.step(-10).cells().nth(6), Some((1, true)));
+    }
+
+    #[test]
+    fn removed_notices_stay_hidden_until_windows_drops_them() {
+        let make = |id, at| Notice {
+            id,
+            app: "A".into(),
+            app_id: String::new(),
+            icon: None,
+            title: String::new(),
+            body: String::new(),
+            at,
+        };
+        let ids = |list: Vec<Notice>| list.iter().map(|n| n.id).collect::<Vec<_>>();
+        let seen = [make(1, 10), make(2, 20), make(3, 30)];
+        let mut removing = Removing::default();
+        removing.add(&NoticeCommand::Remove(vec![1]), &seen);
+        removing.add(&NoticeCommand::Open { id: 2, app_id: String::new() }, &seen);
+        // Windows chưa kịp xoá: danh sách đọc được vẫn đủ ba cái.
+        assert_eq!(ids(removing.filter(&seen)), [3]);
+        for _ in 0..REMOVE_TRIES {
+            assert_eq!(removing.overdue(), [1, 2]);
+        }
+        assert!(removing.overdue().is_empty());
+        assert_eq!(ids(removing.filter(&seen)), [3]);
+        // Xoá xong rồi thì mã cũ dùng cho thông báo mới vẫn hiện.
+        assert_eq!(ids(removing.filter(&seen[2..])), [3]);
+        assert_eq!(ids(removing.filter(&[make(1, 40), make(3, 30)])), [1, 3]);
+        // Thông báo tới sau khi bấm "Xoá tất cả" không bị giấu.
+        removing.add(&NoticeCommand::Clear, &seen[2..]);
+        assert_eq!(ids(removing.filter(&[make(3, 30), make(4, 50)])), [4]);
     }
 }

@@ -31,6 +31,7 @@ SmallTaskbar ẩn cửa sổ taskbar của Explorer (`Shell_TrayWnd`) để thay
 - **Góc bo bị răng cưa:** vùng cắt của Windows không khử răng cưa. Góc giờ do lớp vẽ tự bo, vùng cắt chỉ còn là hình chữ nhật quanh từng cụm.
 - **Nền chung:** menu và mọi bảng dùng cùng màu với thanh và lấy nền từ hình nền, không theo cửa sổ nằm dưới. Mục "Nền" trong menu có thêm kiểu Trong suốt; kiểu này có bóng đổ dưới chữ để đọc được trên hình nền sáng.
 - **Chuyển động khi tương tác:** biểu tượng nhấc lên khi trỏ, lún khi nhấn và nảy lại; nút ứng dụng mới phóng lên, chuông rung khi có thông báo mới. Bảng nở ra từ phía thanh, các hàng vào nối đuôi nhau; ô bật/tắt, công tắc, núm trượt và lịch chuyển dần. Tắt hiệu ứng trong Windows thì mọi thứ đổi ngay.
+- **Thông báo đã xoá hiện lại:** Windows nhận lệnh xoá rồi khoảng 0,25 giây sau mới xoá thật, thanh đọc danh sách ngay nên lấy về cái cũ. Nay thông báo đã xoá được giấu cho tới khi Windows xoá xong, và nhắc lại nếu Windows bỏ sót. Mỗi 4 giây chỉ phân tích thông báo mới thay vì làm lại tất cả.
 - **Task View, Alt+Tab** không còn bị tính là toàn màn hình.
 
 Lệnh mở bảng gốc dùng `ms-actioncenter:` và `SC_TASKLIST`. Không ghi thêm Registry, không thay hay xoá thành phần Shell.

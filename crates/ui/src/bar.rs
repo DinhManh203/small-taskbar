@@ -5,9 +5,10 @@
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::rc::Rc;
+use std::time::Instant;
 
 use taskbar_core::clock::LocalTime;
-use taskbar_core::color::{Color, Palette};
+use taskbar_core::color::{Color, Palette, ThemeMode};
 use taskbar_core::config::{Config, Edge};
 use taskbar_core::data::{MenuAction, MenuItem, NetKind, QuickStatus, StatusSnapshot, SystemMetrics, TrayIcon};
 use taskbar_core::groups::AppGroup;
@@ -23,7 +24,7 @@ use windows::UI::Color as UiColor;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionDrawingSurface, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
-    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
+    CompositionShadow, CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
@@ -63,13 +64,16 @@ use crate::{glyph, icons};
 use crate::painter::{WarpPainter, draw_pic};
 use crate::popup::{PopupMenu, Tooltip};
 use crate::preview::{PreviewPlace, PreviewWindow};
-use crate::motion::{self, Glow, Lap, WM_APP_FRAME};
+use crate::motion::{self, Bounce, Glow, Lap, Touch, WM_APP_FRAME, placed};
 use crate::spring;
 use crate::start::{StartStyle, StartWindow};
 use crate::text::TextEngine;
 
 pub const CLASS_NAME: PCWSTR = w!("TaskbarUiFloatingBar");
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Bóng đổ dưới chữ khi thanh trong suốt: độ nhoè (DIP) và độ đậm.
+const HALO_BLUR: f32 = 3.0;
+const HALO_OPACITY: f32 = 0.9;
 const TIMER_CLOCK: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
@@ -192,6 +196,78 @@ type EventHandler = Box<dyn Fn(BarEvent) -> Option<u32>>;
 type RawHandler = Box<dyn Fn(u32, usize, isize) -> bool>;
 type RgnKey = (bool, i32, i32, i32, i32, i32, i32);
 
+/// Mọi chuyển động của các nút trên thanh, trừ vị trí.
+#[derive(Default)]
+struct Feel {
+    glow: Glow<HitTarget>,
+    /// Cửa sổ đang dùng: nền nút sáng dần lên và tắt dần.
+    active: Glow<isize>,
+    /// Nút của ứng dụng vừa mở đang phóng lên.
+    pops: RefCell<Vec<(isize, Bounce)>>,
+    /// Mũi tên của khay lật nửa vòng khi bảng icon ẩn mở.
+    arrow: Cell<Bounce>,
+    /// Lúc chuông bắt đầu rung vì có thông báo mới.
+    ring: Cell<Option<Instant>>,
+    unread: Cell<usize>,
+}
+
+/// Nút mới bắt đầu từ cỡ này.
+const POP_FROM: f32 = 0.45;
+
+impl Feel {
+    /// Tiến `dt` giây; `old` là các nút của khung trước. `true` nếu còn gì đang đổi.
+    fn step(&self, view: &BarView, old: Option<&[isize]>, hot: Option<HitTarget>, dt: f32) -> bool {
+        let still = !dt.is_finite();
+        let mut moving = self.glow.step(hot.as_slice(), dt);
+
+        let lit: Vec<isize> = view.apps.iter().filter(|g| g.is_active()).map(|g| g.main().hwnd).collect();
+        if old.is_some() {
+            moving |= self.active.step(&lit, dt);
+        } else {
+            self.active.snap(&lit);
+        }
+
+        let mut pops = self.pops.borrow_mut();
+        pops.retain_mut(|(_, pop)| pop.step(1.0, dt));
+        if let Some(old) = old.filter(|_| !still) {
+            let new = view.apps.iter().filter(|g| !old.iter().any(|&k| g.contains(k)));
+            pops.extend(new.map(|g| (g.main().hwnd, Bounce::at(POP_FROM))));
+        }
+        moving |= !pops.is_empty();
+
+        let mut arrow = self.arrow.get();
+        moving |= arrow.step(if view.tray_open { 1.0 } else { 0.0 }, dt);
+        self.arrow.set(arrow);
+
+        let unread = view.unread;
+        if unread > self.unread.replace(unread) && old.is_some() && !still {
+            self.ring.set(Some(Instant::now()));
+        }
+        let ringing = self.ring.get().is_some_and(|t| t.elapsed().as_secs_f32() < motion::RING_TIME);
+        if !ringing || still {
+            self.ring.set(None);
+        }
+        moving || ringing
+    }
+
+    fn pop(&self, group: &AppGroup) -> f32 {
+        self.pops.borrow().iter().find(|(k, _)| group.contains(*k)).map_or(1.0, |(_, p)| p.x)
+    }
+
+    fn active(&self, group: &AppGroup) -> f32 {
+        group.windows.iter().map(|w| self.active.of(w.hwnd)).fold(0.0, f32::max)
+    }
+
+    /// Góc nghiêng của chuông và cỡ của số đếm trên nó.
+    fn ring(&self) -> (f32, f32) {
+        self.ring.get().map_or((0.0, 1.0), |t| {
+            let t = t.elapsed().as_secs_f32();
+            let left = (1.0 - t / 0.3).max(0.0);
+            (motion::ring_turn(t), 1.0 + 0.5 * left * left)
+        })
+    }
+}
+
 struct Shown {
     layout: BarLayout,
     /// Cửa sổ chính của từng nút và mã của từng icon khay, để nhận ra cùng một nút sau khi đổi chỗ.
@@ -276,6 +352,8 @@ struct BarState {
     brush: CompositionSurfaceBrush,
     surface: RefCell<Option<CompositionDrawingSurface>>,
     glass_brush: RefCell<Option<GlassBrush>>,
+    /// Độ nhoè (điểm ảnh) của bóng đổ đang có dưới chữ và biểu tượng; 0 là không có.
+    halo: Cell<f32>,
     painter: Rc<WarpPainter>,
     text: Rc<TextEngine>,
     menu: RefCell<Option<PopupMenu>>,
@@ -303,7 +381,7 @@ struct BarState {
     indicator_at: Cell<Option<Indicator>>,
     /// Bố cục đang thấy trên màn hình, trượt dần tới `layout`.
     shown: RefCell<Option<Shown>>,
-    glow: Glow<HitTarget>,
+    feel: Feel,
     lap: Lap,
     tip_target: Cell<Option<HitTarget>>,
     /// Nút vừa bấm: không hiện tên lại cho tới khi con trỏ rời nó, kẻo che menu vừa mở.
@@ -401,6 +479,7 @@ impl BarWindow {
             brush,
             surface: RefCell::new(None),
             glass_brush: RefCell::new(None),
+            halo: Cell::new(0.0),
             painter: Rc::clone(&painter),
             text: Rc::clone(&text),
             menu: RefCell::new(None),
@@ -423,7 +502,7 @@ impl BarWindow {
             drag: Cell::new(None),
             indicator_at: Cell::new(None),
             shown: RefCell::new(None),
-            glow: Glow::default(),
+            feel: Feel::default(),
             lap: Lap::default(),
             tip_target: Cell::new(None),
             tip_muted: Cell::new(None),
@@ -1007,9 +1086,28 @@ impl BarState {
         }
     }
 
-    fn sync_glass(&self, want_glass: bool, blur_sigma: f32) {
+    /// Bóng đổ theo đúng nét chữ và biểu tượng, để chúng đọc được trên hình nền sáng khi thanh không có nền.
+    fn sync_halo(&self, blur_px: f32) {
+        if (self.halo.replace(blur_px) - blur_px).abs() < 0.01 {
+            return;
+        }
+        let shadow = (blur_px > 0.0).then(|| self.make_halo(blur_px)).and_then(Result::ok);
+        let _ = self.content_visual.SetShadow(shadow.as_ref());
+    }
+
+    fn make_halo(&self, blur_px: f32) -> windows::core::Result<CompositionShadow> {
+        let shadow = self.compositor.CreateDropShadow()?;
+        shadow.SetMask(&self.brush)?;
+        shadow.SetColor(windows::UI::Color { A: 255, R: 0, G: 0, B: 0 })?;
+        shadow.SetOpacity(HALO_OPACITY)?;
+        shadow.SetBlurRadius(blur_px)?;
+        shadow.cast()
+    }
+
+    /// `blur_sigma` là `None` thì thanh trong suốt: cửa sổ vẫn bật kính mờ nhưng không vẽ lớp nào.
+    fn sync_glass(&self, want_glass: bool, blur_sigma: Option<f32>) {
         let applied = want_glass && glass::set_window_backdrop(self.hwnd.get(), true);
-        if applied {
+        if applied && let Some(blur_sigma) = blur_sigma {
             let need_new = self
                 .glass_brush
                 .borrow()
@@ -1026,7 +1124,9 @@ impl BarState {
                 }
             }
         } else {
-            let _ = glass::set_window_backdrop(self.hwnd.get(), false);
+            if !applied {
+                let _ = glass::set_window_backdrop(self.hwnd.get(), false);
+            }
             for isl in &self.islands {
                 let _ = isl
                     .visual
@@ -1131,7 +1231,10 @@ impl BarState {
         let size_changed = self.phys_size.get() != (phys_w, phys_h);
 
         self.sync_topmost(view.fullscreen);
-        self.sync_glass(view.glass_active, view.config.glass_blur * scale);
+        // Chế độ trong suốt không làm mờ phía sau thanh, chỉ các bảng mới cần kính mờ.
+        let clear = view.glass_active && view.config.theme == ThemeMode::Clear;
+        self.sync_glass(view.glass_active, (!clear).then_some(view.config.glass_blur * scale));
+        self.sync_halo(if clear { HALO_BLUR * scale } else { 0.0 });
 
         if (move_window && rect_changed) || size_changed {
             let z = if view.fullscreen {
@@ -1241,13 +1344,16 @@ impl BarState {
             layout.apps[i].x = (d.x as f32 / scale - d.grab).clamp(first, last);
         }
         let hot = view.hover.filter(|_| lifted.is_none()).map(glow_key);
-        let glowing = self.glow.step(hot.as_slice(), dt);
+        let feeling = {
+            let shown = self.shown.borrow();
+            self.feel.step(&view, shown.as_ref().map(|s| &*s.apps), hot, dt)
+        };
 
         self.sync_islands(&view, &layout, scale);
         self.sync_indicator(&target, &view, lifted.map(|(i, _)| (i, layout.apps[i])), scale);
         if let Some(surface) = self.surface.borrow().as_ref() {
             self.painter.repaint(surface, scale, |rt| {
-                draw_bar(rt, &self.text, &view, &layout, lifted.map(|(i, _)| i), &self.glow, scale);
+                draw_bar(rt, &self.text, &view, &layout, lifted.map(|(i, _)| i), &self.feel, scale);
             })?;
         }
         *self.shown.borrow_mut() = Some(Shown {
@@ -1255,7 +1361,7 @@ impl BarState {
             apps: view.apps.iter().take(target.apps.len()).map(|g| g.main().hwnd).collect(),
             tray: view.tray.iter().map(|t| t.id).collect(),
         });
-        self.lap.finish(self.hwnd.get(), gliding || glowing);
+        self.lap.finish(self.hwnd.get(), gliding || feeling);
         if !gliding && lifted.is_none() {
             self.sync_region(&target);
         }
@@ -1281,6 +1387,21 @@ impl BarState {
         self.layout
             .borrow()
             .hit_test(x_px as f32 / scale, y_px as f32 / scale)
+    }
+
+    /// Nút dưới con trỏ lún xuống cho tới khi nhả chuột hoặc con trỏ rời đi.
+    fn press(&self, x: i32, y: i32) {
+        let target = self.hit(x, y);
+        if target != HitTarget::Empty {
+            self.feel.glow.press(glow_key(target));
+            motion::request_frame(self.hwnd.get());
+        }
+    }
+
+    fn release(&self) {
+        if self.feel.glow.release() {
+            motion::request_frame(self.hwnd.get());
+        }
     }
 
     fn begin_drag(&self, x: i32, y: i32) {
@@ -1440,10 +1561,11 @@ fn draw_bar(
     view: &BarView,
     layout: &BarLayout,
     lifted: Option<usize>,
-    glow: &Glow<HitTarget>,
+    feel: &Feel,
     scale: f32,
 ) {
     let h = layout.height;
+    let glow = &feel.glow;
     let pal = view.palette;
     let rad = view.config.radius;
     let b = 1.0 / valid_scale(scale);
@@ -1481,6 +1603,15 @@ fn draw_bar(
             }
         };
 
+        // Vẽ nội dung của nút `r` theo mức nhấn; biểu tượng (`icon`) còn nhấc nhẹ lên khi được trỏ tới.
+        let feel_icon = |r: RectF, touch: Touch, size: f32, draw: &dyn Fn()| {
+            let center = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            placed(rt, center, (touch.scale(size), 0.0, touch.rise(b)), draw);
+        };
+        let feel_text = |r: RectF, touch: Touch, draw: &dyn Fn()| {
+            placed(rt, (r.x + r.w * 0.5, r.y + r.h * 0.5), (touch.scale(r.w), 0.0, 0.0), draw);
+        };
+
         // 1. Nền 3 đảo nổi (hoặc thanh liền) — giữ đúng theme Translucent #0e1116, bo góc 4 px, mặc định không viền.
         if layout.clustered {
             if let Some(c) = layout.left_cluster {
@@ -1499,13 +1630,8 @@ fn draw_bar(
 
         // 2. Nút Start (icon vector 4 ô vuông accent).
         hover(layout.start, glow.of(HitTarget::Start));
-        icons::draw_start(
-            rt,
-            layout.start.x + layout.start.w * 0.5,
-            layout.start.y + layout.start.h * 0.5,
-            20.0,
-            &acc_b,
-        );
+        let (cx, cy) = (layout.start.x + layout.start.w * 0.5, layout.start.y + layout.start.h * 0.5);
+        feel_icon(layout.start, glow.touch(HitTarget::Start), 20.0, &|| icons::draw_start(rt, cx, cy, 20.0, &acc_b));
 
         // Nút Tìm kiếm và Thông báo.
         for (rect, target, icon, fmt) in [
@@ -1515,7 +1641,13 @@ fn draw_bar(
             // Ô Search gốc đang mở tự vẽ kính lúp của nó trong khoảng trống này.
             if let Some(r) = rect.filter(|r| r.w <= 60.0) {
                 hover(r, glow.of(target));
-                text.draw(rt, icon, fmt, (r.x, r.y, r.w, r.h), &txt_b);
+                let turn = if target == HitTarget::Notifications { feel.ring().0 } else { 0.0 };
+                feel_icon(r, glow.touch(target), 20.0, &|| {
+                    // Chuông treo ở đỉnh nên rung quanh đó.
+                    placed(rt, (r.x + r.w * 0.5, r.y + r.h * 0.5 - 8.0), (1.0, turn, 0.0), || {
+                        text.draw(rt, icon, fmt, (r.x, r.y, r.w, r.h), &txt_b);
+                    });
+                });
             }
         }
 
@@ -1524,8 +1656,11 @@ fn draw_bar(
             let label = if view.unread > 9 { "9+".to_string() } else { view.unread.to_string() };
             let (w, h) = (if view.unread > 9 { 17.0 } else { 13.0 }, 13.0);
             let (x, y) = (r.x + r.w * 0.5 + 1.0, r.y + r.h * 0.5 - 14.0);
-            rt.FillRoundedRectangle(&rrect(x, y, w, h, h * 0.5), &acc_b);
-            text.draw(rt, &label, &text.badge_fmt, (x, y, w, h), &dark_b);
+            let touch = glow.touch(HitTarget::Notifications);
+            placed(rt, (x + w * 0.5, y + h * 0.5), (feel.ring().1 * touch.scale(20.0), 0.0, touch.rise(b)), || {
+                rt.FillRoundedRectangle(&rrect(x, y, w, h, h * 0.5), &acc_b);
+                text.draw(rt, &label, &text.badge_fmt, (x, y, w, h), &dark_b);
+            });
         }
 
         // 3. Chip CPU / RAM live (bấm mở Task Manager).
@@ -1540,8 +1675,10 @@ fn draw_bar(
                     }
                 }
             };
-            stat(sr.x + 8.0, "CPU", view.metrics.cpu_pct);
-            stat(sr.x + 70.0, "RAM", view.metrics.ram_pct);
+            feel_text(sr, glow.touch(HitTarget::SysChip), &|| {
+                stat(sr.x + 8.0, "CPU", view.metrics.cpu_pct);
+                stat(sr.x + 70.0, "RAM", view.metrics.ram_pct);
+            });
         }
 
         // Pin thiết bị không dây: xanh khi đang sạc, đỏ khi yếu, mờ khi thiết bị ngủ.
@@ -1556,9 +1693,11 @@ fn draw_bar(
                     d if !d.live => &mut_b,
                     _ => &txt_b,
                 };
-                text.draw(rt, glyph::gadget(dev.kind), &text.icon_fmt, (r.x + 4.0, r.y, 18.0, r.h), &mut_b);
-                let label = format!("{}%", dev.percent);
-                text.draw(rt, &label, &text.status_fmt, (r.x + 24.0, r.y, r.w - 25.0, r.h), fg);
+                feel_text(*r, glow.touch(HitTarget::Gadget(i)), &|| {
+                    text.draw(rt, glyph::gadget(dev.kind), &text.icon_fmt, (r.x + 4.0, r.y, 18.0, r.h), &mut_b);
+                    let label = format!("{}%", dev.percent);
+                    text.draw(rt, &label, &text.status_fmt, (r.x + 24.0, r.y, r.w - 25.0, r.h), fg);
+                });
             }
         }
 
@@ -1570,20 +1709,23 @@ fn draw_bar(
             let app = group.main();
             let active = group.is_active();
             let level = if lifted == Some(i) { 1.0 } else { glow.of(HitTarget::App(i)) };
-            if active {
+            let lit = feel.active(group);
+            if lit > 0.0 {
+                act_b.SetOpacity(lit);
                 rt.FillRoundedRectangle(&rrect(r.x, r.y, r.w, r.h, rad), &act_b);
-            } else {
-                hover(*r, level);
+                act_b.SetOpacity(1.0);
             }
+            hover(*r, level * (1.0 - lit));
             let labeled = r.w >= APP_SLOT_LABEL_MIN;
             let icon_sz = APP_ICON;
             let ix = if labeled { r.x + 9.0 } else { r.x + (r.w - icon_sz) * 0.5 };
             let iy = r.y + (r.h - icon_sz) * 0.5;
-            if let Some(pic) = &app.icon {
-                draw_pic(rt, pic, ix, iy, icon_sz, icon_sz, 1.0);
-            } else {
-                icons::draw_app_fallback(rt, ix + icon_sz * 0.5, iy + icon_sz * 0.5, icon_sz - 3.0, &mut_b);
-            }
+            let touch = glow.touch(HitTarget::App(i));
+            let center = (ix + icon_sz * 0.5, iy + icon_sz * 0.5);
+            placed(rt, center, (touch.scale(icon_sz) * feel.pop(group), 0.0, touch.rise(b)), || match &app.icon {
+                Some(pic) => draw_pic(rt, pic, ix, iy, icon_sz, icon_sz, 1.0),
+                None => icons::draw_app_fallback(rt, center.0, center.1, icon_sz - 3.0, &mut_b),
+            });
 
             let count = group.windows.len();
             let badge_h = if labeled { 16.0 } else { 13.0 };
@@ -1616,23 +1758,31 @@ fn draw_bar(
         if let Some(r) = layout.overflow {
             let hidden = view.apps.len() - layout.apps.len();
             hover(r, glow.of(HitTarget::Overflow(0)));
-            if let Ok(tl) = text.layout(&format!("+{hidden}"), &text.clock_fmt, r.w, r.h, true) {
-                let at = Vector2 { x: r.x, y: r.y };
-                rt.DrawTextLayout(at, &tl, &txt_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-            }
+            feel_text(r, glow.touch(HitTarget::Overflow(0)), &|| {
+                if let Ok(tl) = text.layout(&format!("+{hidden}"), &text.clock_fmt, r.w, r.h, true) {
+                    let at = Vector2 { x: r.x, y: r.y };
+                    rt.DrawTextLayout(at, &tl, &txt_b, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+                }
+            });
         }
 
         // Khay hệ thống: mũi tên mở bảng còn lại và icon của ứng dụng chạy nền.
         if let Some(r) = layout.tray_more {
             hover(r, if view.tray_open { 1.0 } else { glow.of(HitTarget::TrayMore) });
-            let arrow = if view.tray_open { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_UP };
-            text.draw(rt, arrow, &text.icon_small_fmt, (r.x, r.y, r.w, r.h), &txt_b);
+            let turn = feel.arrow.get().x;
+            // Lật xong thì dùng đúng ký hiệu mũi tên xuống để khỏi lệch nửa điểm ảnh.
+            let (arrow, turn) = if turn == 1.0 { (glyph::CHEVRON_DOWN, 0.0) } else { (glyph::CHEVRON_UP, turn) };
+            let center = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+            placed(rt, center, (glow.touch(HitTarget::TrayMore).scale(16.0), turn, 0.0), || {
+                text.draw(rt, arrow, &text.icon_small_fmt, (r.x, r.y, r.w, r.h), &txt_b);
+            });
         }
         for (i, (r, item)) in layout.tray.iter().zip(&view.tray).enumerate().filter(|(_, (r, _))| r.w > 0.0) {
             hover(*r, glow.of(HitTarget::Tray(i)));
             if let Some(pic) = &item.icon {
                 let (x, y) = (r.x + (r.w - TRAY_ICON) * 0.5, r.y + (r.h - TRAY_ICON) * 0.5);
-                draw_pic(rt, pic, x, y, TRAY_ICON, TRAY_ICON, 1.0);
+                let touch = glow.touch(HitTarget::Tray(i));
+                feel_icon(*r, touch, TRAY_ICON, &|| draw_pic(rt, pic, x, y, TRAY_ICON, TRAY_ICON, 1.0));
             }
         }
 
@@ -1640,21 +1790,25 @@ fn draw_bar(
         let quick = layout.quick();
         hover(quick, glow.of(HitTarget::Net));
         let cell = |r: RectF| (r.x, r.y, r.w, r.h);
-        text.draw(rt, glyph::network(view.status.net), &text.icon_fmt, cell(layout.net), &txt_b);
-        text.draw(rt, glyph::volume(view.status.audio), &text.icon_fmt, cell(layout.audio), &txt_b);
-        if let (Some(br), Some(bat)) = (layout.battery, view.status.battery) {
-            let accent = d2d_color(pal.accent);
-            icons::draw_battery(rt, br.x + 11.0, br.y + br.h * 0.5, 14.5, bat, accent, &txt_b);
-            let label = format!("{}%", bat.percent);
-            text.draw(rt, &label, &text.status_fmt, (br.x + 22.0, br.y, br.w - 22.0, br.h), &txt_b);
-        }
+        feel_text(quick, glow.touch(HitTarget::Net), &|| {
+            text.draw(rt, glyph::network(view.status.net), &text.icon_fmt, cell(layout.net), &txt_b);
+            text.draw(rt, glyph::volume(view.status.audio), &text.icon_fmt, cell(layout.audio), &txt_b);
+            if let (Some(br), Some(bat)) = (layout.battery, view.status.battery) {
+                let accent = d2d_color(pal.accent);
+                icons::draw_battery(rt, br.x + 11.0, br.y + br.h * 0.5, 14.5, bat, accent, &txt_b);
+                let label = format!("{}%", bat.percent);
+                text.draw(rt, &label, &text.status_fmt, (br.x + 22.0, br.y, br.w - 22.0, br.h), &txt_b);
+            }
+        });
 
         // 6. Đồng hồ hai dòng, bấm mở lịch.
         let clock = layout.clock;
         hover(clock, glow.of(HitTarget::Clock));
         let mid = clock.y + clock.h * 0.5;
-        text.draw(rt, &view.time, &text.clock_fmt, (clock.x, mid - 15.0, clock.w, 16.0), &txt_b);
-        text.draw(rt, &view.date, &text.small_fmt, (clock.x, mid, clock.w, 14.0), &mut_b);
+        feel_text(clock, glow.touch(HitTarget::Clock), &|| {
+            text.draw(rt, &view.time, &text.clock_fmt, (clock.x, mid - 15.0, clock.w, 16.0), &txt_b);
+            text.draw(rt, &view.date, &text.small_fmt, (clock.x, mid, clock.w, 14.0), &mut_b);
+        });
 
         // 7. Dải "Hiện desktop" ở mép phải.
         hover(layout.show_desktop, glow.of(HitTarget::ShowDesktop));
@@ -1838,8 +1992,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             if wparam.0 & MK_LBUTTON == 0 {
+                state.release();
                 state.end_drag();
             } else if state.drag_to(x) {
+                state.release();
                 return LRESULT(0);
             }
             let hit = state.hit(x, y);
@@ -1867,6 +2023,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_MOUSELEAVE => {
             state.tracking_mouse.set(false);
+            state.release();
             state.tip_muted.set(None);
             state.hide_tip();
             state.dispatch(BarEvent::Hover(None));
@@ -1886,15 +2043,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            state.press(x, y);
             state.begin_drag(x, y);
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            state.release();
             state.end_drag();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             state.hide_tip();
+            state.release();
             if state.end_drag() {
                 return LRESULT(0);
             }

@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1
 
 use super::{Brushes, CC_W, CcHit, CcInner, ControlAction, ControlStyle, INNER_W, PAD, Panel, in_rect, rrect};
 use crate::glyph;
-use crate::motion;
+use crate::motion::{self, placed};
 use crate::painter::draw_pic;
 
 const HEAD_H: f32 = 44.0;
@@ -50,6 +50,8 @@ pub(super) struct NoticeView {
     /// Tháng đang xem; `None` là tháng hiện tại.
     month: Cell<Option<Month>>,
     wheel: Cell<f32>,
+    /// Lịch vừa sang tháng khác: phần quãng trượt còn lại, dương là tháng sau.
+    turn: Cell<f32>,
 }
 
 impl CcInner {
@@ -60,6 +62,7 @@ impl CcInner {
         v.goal.set(0.0);
         v.month.set(None);
         v.wheel.set(0.0);
+        v.turn.set(0.0);
         self.arrange_notices();
     }
 
@@ -107,6 +110,7 @@ impl CcInner {
             let today = Month::of(style.now);
             let month = self.notices.month.get().unwrap_or(today).step(by);
             self.notices.month.set(Some(month).filter(|m| *m != today));
+            self.notices.turn.set(by.signum() as f32);
         }
     }
 
@@ -116,7 +120,9 @@ impl CcInner {
         let left = v.goal.get() - v.scroll.get();
         let near = left.abs() < 0.3;
         v.scroll.set(v.scroll.get() + if near { left } else { left * motion::progress(dt, motion::TAU_SCROLL) });
-        !near
+        let turn = v.turn.get() * (1.0 - motion::progress(dt, motion::TAU_MOVE));
+        v.turn.set(if turn.abs() < 0.01 { 0.0 } else { turn });
+        !near || v.turn.get() != 0.0
     }
 
     fn notice_list_h(&self) -> f32 {
@@ -215,7 +221,11 @@ impl CcInner {
                 self.paint();
             }
             CcHit::Today => {
-                v.month.set(None);
+                if let (Some(month), Some(style)) = (v.month.take(), self.style.get()) {
+                    let today = Month::of(style.now);
+                    let later = (month.year, month.month) < (today.year, today.month);
+                    v.turn.set(if later { 1.0 } else { -1.0 });
+                }
                 self.paint();
             }
             _ => return false,
@@ -247,7 +257,8 @@ impl CcInner {
         t.draw(rt, "Thông báo", &t.heading_fmt, (PAD, 0.0, 120.0, HEAD_H), &b.text);
         let g = gear();
         self.paint_glow(rt, b, CcHit::NoticeSettings, &rrect(g.left, g.top, BTN, BTN, rad));
-        t.draw(rt, glyph::SETTINGS, &t.icon_fmt, (g.left, g.top, BTN, BTN), &b.text);
+        let at = (g.left, g.top, BTN, BTN);
+        self.touched(rt, CcHit::NoticeSettings, at, || t.draw(rt, glyph::SETTINGS, &t.icon_fmt, at, &b.text));
 
         let rows = v.rows.borrow();
         if rows.is_empty() {
@@ -257,7 +268,8 @@ impl CcInner {
             let c = clear_button();
             let w = c.right - c.left;
             self.paint_glow(rt, b, CcHit::NoticeClear, &rrect(c.left, c.top, w, BTN, rad));
-            t.draw(rt, "Xoá tất cả", &t.tile_fmt, (c.left, c.top, w, BTN), &b.text);
+            let at = (c.left, c.top, w, BTN);
+            self.touched(rt, CcHit::NoticeClear, at, || t.draw(rt, "Xoá tất cả", &t.tile_fmt, at, &b.text));
 
             let h = self.notice_list_h();
             let clip = D2D_RECT_F { left: 0.0, top: HEAD_H, right: CC_W, bottom: HEAD_H + h };
@@ -266,7 +278,17 @@ impl CcInner {
             let offset = HEAD_H - v.scroll.get();
             let (list, now) = (v.list.borrow(), notices::unix_now());
             for s in rows.iter().filter(|s| offset + s.y + s.h >= HEAD_H && offset + s.y <= HEAD_H + h) {
-                self.paint_notice_row(rt, &list, now, Span { y: offset + s.y, ..*s }, b, rad);
+                let y = offset + s.y;
+                let hit = match s.row {
+                    Row::Card(i) => CcHit::NoticeOpen(i),
+                    Row::More { first, .. } => CcHit::NoticeMore(first),
+                    Row::App(_) => CcHit::None,
+                };
+                let shift = self.intro.shift((y - HEAD_H).max(0.0) / 52.0);
+                let scale = self.glow.touch(hit).scale(CARD_W);
+                placed(rt, (CC_W * 0.5, y + s.h * 0.5), (scale, 0.0, shift), || {
+                    self.paint_notice_row(rt, &list, now, Span { y, ..*s }, b, rad);
+                });
             }
             // SAFETY: Đóng vùng cắt vừa mở.
             unsafe { rt.PopAxisAlignedClip() };
@@ -289,7 +311,8 @@ impl CcInner {
         let close = close_rect(s.row, s.y);
         let draw_close = |hit: CcHit| {
             self.paint_glow(rt, b, hit, &rrect(close.left, close.top, CLOSE, CLOSE, rad));
-            t.draw(rt, glyph::CLOSE, &t.icon_small_fmt, (close.left, close.top, CLOSE, CLOSE), &b.text);
+            let at = (close.left, close.top, CLOSE, CLOSE);
+            self.touched(rt, hit, at, || t.draw(rt, glyph::CLOSE, &t.icon_small_fmt, at, &b.text));
         };
         match s.row {
             Row::App(i) => {
@@ -344,7 +367,8 @@ impl CcInner {
         let buttons = [(CcHit::MonthUp, glyph::CHEVRON_UP), (CcHit::MonthDown, glyph::CHEVRON_DOWN)];
         for (r, (hit, icon)) in month_buttons().into_iter().zip(buttons) {
             self.paint_glow(rt, b, hit, &rrect(r.left, r.top, BTN, BTN, rad));
-            t.draw(rt, icon, &t.icon_small_fmt, (r.left, r.top, BTN, BTN), &b.text);
+            let at = (r.left, r.top, BTN, BTN);
+            self.touched(rt, hit, at, || t.draw(rt, icon, &t.icon_small_fmt, at, &b.text));
         }
 
         let cell_w = INNER_W / 7.0;
@@ -352,22 +376,40 @@ impl CcInner {
         for (i, name) in ["T2", "T3", "T4", "T5", "T6", "T7", "CN"].iter().enumerate() {
             t.draw(rt, name, &t.small_fmt, (PAD + i as f32 * cell_w, head, cell_w, DAYS_H), &b.muted);
         }
-        for (slot, (day, inside)) in month.cells().enumerate() {
-            let x = PAD + (slot % 7) as f32 * cell_w;
-            let y = head + DAYS_H + (slot / 7) as f32 * WEEK_H;
-            let is_today = inside && month == today && day == now.day;
-            if is_today {
-                let point = Vector2 { x: x + cell_w * 0.5, y: y + WEEK_H * 0.5 };
-                // SAFETY: Chấm tròn đánh dấu hôm nay.
-                unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 13.5, radiusY: 13.5 }, &b.accent) };
+        let turn = self.notices.turn.get();
+        let days = head + DAYS_H;
+        let clip = D2D_RECT_F { left: 0.0, top: days, right: CC_W, bottom: days + WEEK_H * 6.0 };
+        let fade = |v: f32| {
+            for brush in [&b.text, &b.faint, &b.accent, &b.dark] {
+                // SAFETY: Brush của chính lượt vẽ này.
+                unsafe { brush.SetOpacity(v) };
             }
-            let fg = match (is_today, inside) {
-                (true, _) => &b.dark,
-                (_, true) => &b.text,
-                _ => &b.faint,
-            };
-            t.draw(rt, &day.to_string(), &t.tile_fmt, (x, y, cell_w, WEEK_H), fg);
+        };
+        // SAFETY: `PushAxisAlignedClip` luôn đi cặp với `PopAxisAlignedClip` bên dưới.
+        unsafe { rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        fade(1.0 - turn.abs());
+        for (slot, (day, inside)) in month.cells().enumerate() {
+            let shift = turn * WEEK_H * 1.5 + self.intro.shift(1.0 + (slot / 7) as f32);
+            placed(rt, (0.0, 0.0), (1.0, 0.0, shift), || {
+                let x = PAD + (slot % 7) as f32 * cell_w;
+                let y = head + DAYS_H + (slot / 7) as f32 * WEEK_H;
+                let is_today = inside && month == today && day == now.day;
+                if is_today {
+                    let point = Vector2 { x: x + cell_w * 0.5, y: y + WEEK_H * 0.5 };
+                    // SAFETY: Chấm tròn đánh dấu hôm nay.
+                    unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: 13.5, radiusY: 13.5 }, &b.accent) };
+                }
+                let fg = match (is_today, inside) {
+                    (true, _) => &b.dark,
+                    (_, true) => &b.text,
+                    _ => &b.faint,
+                };
+                t.draw(rt, &day.to_string(), &t.tile_fmt, (x, y, cell_w, WEEK_H), fg);
+            });
         }
+        fade(1.0);
+        // SAFETY: Đóng vùng cắt vừa mở.
+        unsafe { rt.PopAxisAlignedClip() };
     }
 }
 

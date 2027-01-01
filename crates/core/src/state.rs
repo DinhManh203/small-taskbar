@@ -75,7 +75,7 @@ pub struct Update {
 
 impl AppState {
     pub fn new(config: Config, now: LocalTime, glass_available: bool) -> Self {
-        let glass_active = config.theme == ThemeMode::Translucent && glass_available;
+        let glass_active = config.theme.uses_glass() && glass_available;
         let palette = Palette::for_mode(config.theme, None, config.glass_opacity, glass_active);
         Self {
             now,
@@ -103,7 +103,7 @@ impl AppState {
 
     fn refresh_palette(&mut self, glass_available: bool) {
         self.glass_active =
-            self.config.theme == ThemeMode::Translucent && glass_available && !self.fullscreen;
+            self.config.theme.uses_glass() && glass_available && !self.fullscreen;
         let tint = if self.config.follow_wallpaper_accent || self.config.theme == ThemeMode::Wallpaper {
             self.wallpaper_tint
         } else {
@@ -315,11 +315,7 @@ impl AppState {
                     }
                 }
                 MenuAction::CycleTheme => {
-                    self.config.theme = match self.config.theme {
-                        ThemeMode::Translucent => ThemeMode::Solid,
-                        ThemeMode::Solid => ThemeMode::Wallpaper,
-                        ThemeMode::Wallpaper => ThemeMode::Translucent,
-                    };
+                    self.config.theme = self.config.theme.next();
                     self.refresh_palette(glass_available);
                     Update {
                         repaint: true,
@@ -617,6 +613,9 @@ mod tests {
         assert!(st.on(Action::SetFullscreen(true), true).sync_glass);
         assert!(!st.glass_active);
         assert!(st.on(Action::SetFullscreen(false), true).sync_glass);
+        assert!(st.glass_active);
+        st.on(Action::MenuCommand(MenuAction::CycleTheme), true);
+        assert_eq!(st.config.theme, ThemeMode::Clear);
         assert!(st.glass_active);
         st.on(Action::MenuCommand(MenuAction::CycleTheme), true);
         assert_eq!(st.config.theme, ThemeMode::Solid);

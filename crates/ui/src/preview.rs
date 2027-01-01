@@ -22,13 +22,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
     IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
+use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME, placed};
 use crate::painter::{WarpPainter, draw_pic};
 use crate::popup::{GlassStyle, VisualStack, solid};
 use crate::start::StartStyle;
@@ -307,6 +307,17 @@ impl PreviewState {
         }
     }
 
+    fn release(&self) {
+        if self.glow.release() {
+            motion::request_frame(self.hwnd);
+        }
+    }
+
+    /// Ô `i` co lại bao nhiêu khi đang bị nhấn.
+    fn pressed_scale(&self, i: usize, frame: RectF) -> f32 {
+        self.glow.touch(PreviewHit::Window(i)).scale(frame.w)
+    }
+
     fn pick(&self, hit: PreviewHit, close: bool) {
         let (PreviewHit::Window(i) | PreviewHit::Close(i)) = hit;
         let Some((hwnd, group)) = self.items.borrow().get(i).map(|it| (it.windows[0].hwnd, it.group.is_some())) else {
@@ -350,7 +361,7 @@ impl PreviewState {
         let (t, pal, rad) = (&self.text, style.palette, style.radius);
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let (Some(bg), Some(hover), Some(text), Some(muted), Some(red), Some(border)) = (
-                solid(rt, pal.popup_bg),
+                solid(rt, pal.panel),
                 solid(rt, pal.hover),
                 solid(rt, pal.text),
                 solid(rt, pal.muted),
@@ -370,53 +381,65 @@ impl PreviewState {
             }
             for (i, (cell, item)) in layout.cells.iter().zip(items.iter()).enumerate() {
                 let f = cell.frame;
-                let glow = self.glow.of(PreviewHit::Window(i));
-                // SAFETY: Như trên.
-                unsafe {
-                    hover.SetOpacity(glow);
-                    rt.FillRoundedRectangle(&rounded(f, rad * 0.5), &hover);
-                }
-                // Mỗi ứng dụng một icon, kể cả khi nó góp nhiều cửa sổ vào nhóm.
-                let first = |n: usize| !item.windows[..n].iter().any(|o| o.app_id == item.windows[n].app_id);
-                let icons = item.windows.iter().enumerate().filter(|(n, _)| first(*n)).filter_map(|(_, w)| w.icon.as_ref());
-                let mut x = f.x + 8.0;
-                for pic in icons.take(HEAD_ICONS) {
-                    draw_pic(rt, pic, x, f.y + (HEAD_H - ICON) * 0.5, ICON, ICON, 1.0);
-                    x += ICON + 4.0;
-                }
-                let x = x.max(f.x + 8.0 + ICON + 4.0) + 2.0;
-                let grouped = item.group.is_some();
-                let right = if grouped { f.x + f.w - 8.0 } else { cell.close.x - 4.0 };
-                let title = if grouped { format!("Nhóm {} cửa sổ", item.windows.len()) } else { item.windows[0].title.clone() };
-                t.draw(rt, &title, &t.tip_fmt, (x, f.y, right - x, HEAD_H), &text);
-                if !grouped && hot.contains(&PreviewHit::Window(i)) {
-                    let c = cell.close;
+                let center = (f.x + f.w * 0.5, f.y + f.h * 0.5);
+                placed(rt, center, (self.pressed_scale(i, f), 0.0, 0.0), || {
+                    let glow = self.glow.of(PreviewHit::Window(i));
                     // SAFETY: Như trên.
                     unsafe {
-                        red.SetOpacity(self.glow.of(PreviewHit::Close(i)));
-                        rt.FillRoundedRectangle(&rounded(c, rad * 0.5), &red);
+                        hover.SetOpacity(glow);
+                        rt.FillRoundedRectangle(&rounded(f, rad * 0.5), &hover);
                     }
-                    t.draw(rt, glyph::CLOSE, &t.icon_small_fmt, (c.x, c.y, c.w, c.h), &text);
-                }
-                for (n, win) in item.windows.iter().enumerate() {
-                    if thumbs.get(i).and_then(|c| c.get(n)).is_some_and(Option::is_some) {
-                        continue;
+                    // Mỗi ứng dụng một icon, kể cả khi nó góp nhiều cửa sổ vào nhóm.
+                    let first = |n: usize| !item.windows[..n].iter().any(|o| o.app_id == item.windows[n].app_id);
+                    let icons = item.windows.iter().enumerate().filter(|(n, _)| first(*n)).filter_map(|(_, w)| w.icon.as_ref());
+                    let mut x = f.x + 8.0;
+                    for pic in icons.take(HEAD_ICONS) {
+                        draw_pic(rt, pic, x, f.y + (HEAD_H - ICON) * 0.5, ICON, ICON, 1.0);
+                        x += ICON + 4.0;
                     }
-                    // Không có ảnh (cửa sổ thu nhỏ từ lâu): icon lớn thay chỗ.
-                    let at = part_rect(cell.thumb, item.parts[n]);
-                    let size = 32.0;
-                    let (x, y) = (at.x + (at.w - size) * 0.5, at.y + (at.h - size) * 0.5);
-                    match &win.icon {
-                        Some(pic) => draw_pic(rt, pic, x, y, size, size, 1.0),
-                        None => icons::draw_app_fallback(rt, x + 16.0, y + 16.0, size, &muted),
+                    let x = x.max(f.x + 8.0 + ICON + 4.0) + 2.0;
+                    let grouped = item.group.is_some();
+                    let right = if grouped { f.x + f.w - 8.0 } else { cell.close.x - 4.0 };
+                    let title = if grouped { format!("Nhóm {} cửa sổ", item.windows.len()) } else { item.windows[0].title.clone() };
+                    t.draw(rt, &title, &t.tip_fmt, (x, f.y, right - x, HEAD_H), &text);
+                    if !grouped && hot.contains(&PreviewHit::Window(i)) {
+                        let c = cell.close;
+                        // SAFETY: Như trên.
+                        unsafe {
+                            red.SetOpacity(self.glow.of(PreviewHit::Close(i)));
+                            rt.FillRoundedRectangle(&rounded(c, rad * 0.5), &red);
+                        }
+                        let scale = self.glow.touch(PreviewHit::Close(i)).scale(16.0);
+                        placed(rt, (c.x + c.w * 0.5, c.y + c.h * 0.5), (scale, 0.0, 0.0), || {
+                            t.draw(rt, glyph::CLOSE, &t.icon_small_fmt, (c.x, c.y, c.w, c.h), &text);
+                        });
                     }
-                }
+                    for (n, win) in item.windows.iter().enumerate() {
+                        if thumbs.get(i).and_then(|c| c.get(n)).is_some_and(Option::is_some) {
+                            continue;
+                        }
+                        // Không có ảnh (cửa sổ thu nhỏ từ lâu): icon lớn thay chỗ.
+                        let at = part_rect(cell.thumb, item.parts[n]);
+                        let size = 32.0;
+                        let (x, y) = (at.x + (at.w - size) * 0.5, at.y + (at.h - size) * 0.5);
+                        match &win.icon {
+                            Some(pic) => draw_pic(rt, pic, x, y, size, size, 1.0),
+                            None => icons::draw_app_fallback(rt, x + 16.0, y + 16.0, size, &muted),
+                        }
+                    }
+                });
             }
         });
-        for ((cell, item), thumbs) in layout.cells.iter().zip(items.iter()).zip(thumbs.iter()) {
+        for (i, ((cell, item), thumbs)) in layout.cells.iter().zip(items.iter()).zip(thumbs.iter()).enumerate() {
+            let (f, by) = (cell.frame, self.pressed_scale(i, cell.frame));
+            // Ảnh do DWM vẽ nên phải co khung của nó cùng nhịp với phần tự vẽ.
+            let shrink = |r: RectF| {
+                let (cx, cy) = (f.x + f.w * 0.5, f.y + f.h * 0.5);
+                RectF { x: cx + (r.x - cx) * by, y: cy + (r.y - cy) * by, w: r.w * by, h: r.h * by }
+            };
             for (thumb, &part) in thumbs.iter().zip(&item.parts) {
                 if let Some(thumb) = thumb {
-                    thumb.place(part_rect(cell.thumb, part), scale, level);
+                    thumb.place(shrink(part_rect(cell.thumb, part)), scale, level);
                 }
             }
         }
@@ -494,7 +517,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         // Đang mờ dần để đóng thì không nhận thao tác nữa.
-        WM_LBUTTONUP | WM_MBUTTONUP | WM_MOUSEMOVE if !st.shown.get() => LRESULT(0),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MBUTTONUP | WM_MOUSEMOVE if !st.shown.get() => LRESULT(0),
         WM_MOUSEMOVE => {
             if !st.tracking.get() {
                 let mut tme = TRACKMOUSEEVENT {
@@ -511,10 +534,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
+            st.release();
             st.hover(None);
             LRESULT(0)
         }
+        WM_LBUTTONDOWN => {
+            if let Some(hit) = st.hit(lp) {
+                st.glow.press(hit);
+                motion::request_frame(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP | WM_MBUTTONUP => {
+            st.release();
             if let Some(hit) = st.hit(lp) {
                 st.pick(hit, msg == WM_MBUTTONUP);
             }

@@ -26,14 +26,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::glass::{self, GlassBrush};
-use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
+use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME, placed};
 use crate::painter::WarpPainter;
 use crate::text::TextEngine;
 
@@ -175,7 +175,7 @@ impl VisualStack {
                 .as_ref()
                 .is_none_or(|g| (g.sigma - style.blur_sigma).abs() > 0.25);
             if need_new
-                && let Ok(gb) = GlassBrush::create(comp, style.blur_sigma)
+                && let Ok(gb) = GlassBrush::for_panel(comp, style.blur_sigma)
             {
                 let _ = self.glass_visual.SetBrush(&gb.brush);
                 if let Some(old) = self.glass_brush.borrow_mut().replace(gb) {
@@ -492,7 +492,7 @@ impl MenuState {
 
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let (Some(bg_b), Some(hov_b), Some(sep_b), Some(txt_b), Some(red_b), Some(acc_b), Some(key_b)) = (
-                solid(rt, pal.popup_bg),
+                solid(rt, pal.panel),
                 solid(rt, pal.hover),
                 solid(rt, pal.divider),
                 solid(rt, pal.text),
@@ -549,27 +549,30 @@ impl MenuState {
                         };
                         rt.FillRoundedRectangle(&rr, &hov_b);
                     }
-                    if item.checked == Some(true) {
-                        self.text.draw(rt, crate::glyph::CHECK, &self.text.icon_small_fmt, (8.0, top, 18.0, h), &acc_b);
-                    }
-                    let fg = if item.danger {
-                        &red_b
-                    } else {
-                        &txt_b
-                    };
-                    let key_w = if item.key.is_some() { KEY_W } else { 0.0 };
-                    if let Some(key) = item.key {
-                        let at = (menu_w - KEY_W, top, KEY_W, h);
-                        self.text.draw(rt, key.encode_utf8(&mut [0; 4]), &self.text.menu_fmt, at, &key_b);
-                    }
-                    if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, menu_w - LABEL_INSET - key_w, h, false) {
-                        rt.DrawTextLayout(
-                            Vector2 { x: LABEL_X, y: top },
-                            &layout,
-                            fg,
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        );
-                    }
+                    let scale = self.glow.touch(i).scale(menu_w);
+                    placed(rt, (menu_w * 0.5, top + h * 0.5), (scale, 0.0, 0.0), || {
+                        if item.checked == Some(true) {
+                            self.text.draw(rt, crate::glyph::CHECK, &self.text.icon_small_fmt, (8.0, top, 18.0, h), &acc_b);
+                        }
+                        let fg = if item.danger {
+                            &red_b
+                        } else {
+                            &txt_b
+                        };
+                        let key_w = if item.key.is_some() { KEY_W } else { 0.0 };
+                        if let Some(key) = item.key {
+                            let at = (menu_w - KEY_W, top, KEY_W, h);
+                            self.text.draw(rt, key.encode_utf8(&mut [0; 4]), &self.text.menu_fmt, at, &key_b);
+                        }
+                        if let Ok(layout) = self.text.layout(&item.label, &self.text.menu_fmt, menu_w - LABEL_INSET - key_w, h, false) {
+                            rt.DrawTextLayout(
+                                Vector2 { x: LABEL_X, y: top },
+                                &layout,
+                                fg,
+                                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                            );
+                        }
+                    });
                 }
                 rt.PopAxisAlignedClip();
             }
@@ -611,7 +614,7 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             LRESULT(0)
         }
         // Đang mờ dần để đóng thì không nhận thao tác nữa.
-        WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL if !st.shown.get() => LRESULT(0),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_MOUSEWHEEL if !st.shown.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(hwnd);
             LRESULT(0)
@@ -660,7 +663,8 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
-            if st.hovered.replace(None).is_some() {
+            let released = st.glow.release();
+            if st.hovered.replace(None).is_some() || released {
                 st.paint();
             }
             LRESULT(0)
@@ -674,7 +678,16 @@ unsafe extern "system" fn menu_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
             }
             LRESULT(1)
         }
+        WM_LBUTTONDOWN => {
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if let Some(i) = st.hit(y) {
+                st.glow.press(i);
+                motion::request_frame(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
+            st.glow.release();
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             st.pick(hwnd, st.hit(y));
             LRESULT(0)
@@ -775,7 +788,7 @@ impl Tooltip {
         );
         if let Some(surface) = self.state.visuals.surface.borrow().clone() {
             let _ = self.state.painter.repaint(&surface, scale, |rt| {
-                let (Some(bg_b), Some(txt_b)) = (solid(rt, palette.popup_bg), solid(rt, palette.text)) else {
+                let (Some(bg_b), Some(txt_b)) = (solid(rt, palette.panel), solid(rt, palette.text)) else {
                     return;
                 };
                 // SAFETY: Vẽ nền bo góc 4 px và nhãn tooltip trong `BeginDraw`.

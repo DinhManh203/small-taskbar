@@ -16,9 +16,9 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use super::{
-    Brushes, CC_W, CcHit, CcInner, ControlAction, ControlStyle, FOOTER_H, INNER_W, PAD, in_rect, radio_status, rrect,
+    Brushes, CC_W, CcHit, CcInner, ControlAction, ControlStyle, FOOTER_H, INNER_W, PAD, in_rect, knob_dot, radio_status, rrect,
 };
-use crate::motion;
+use crate::motion::{self, placed};
 use crate::painter::draw_pic;
 use crate::glyph;
 
@@ -204,6 +204,7 @@ impl CcInner {
         self.page.reset(page);
         self.hovered.set(CcHit::None);
         self.glow.clear();
+        self.fresh.set(true);
         // SAFETY: Bộ hẹn thuộc chính cửa sổ này.
         unsafe {
             match page {
@@ -255,7 +256,10 @@ impl CcInner {
             rows.sort_by_key(|r| old.iter().position(|o| o.id == r.id).unwrap_or(usize::MAX));
         }
         v.rows.replace(rows);
-        v.loaded.set(true);
+        if !v.loaded.replace(true) {
+            // Lần đọc đầu: công tắc hiện đúng trạng thái ngay, không gạt từ tắt sang bật.
+            self.fresh.set(true);
+        }
         self.scroll_page(0.0);
         self.paint();
     }
@@ -285,6 +289,14 @@ impl CcInner {
         let near = left.abs() < 0.3;
         v.scroll.set(v.scroll.get() + if near { left } else { left * motion::progress(dt, motion::TAU_SCROLL) });
         !near
+    }
+
+    /// Các công tắc đang bật trên trang.
+    pub(super) fn page_switches(&self, page: QuickPage, style: &ControlStyle) -> Vec<CcHit> {
+        let head = (self.page_radio(page, style) == Some(RadioStatus::On)).then_some(CcHit::PageRadio);
+        let rows = self.page.rows.borrow();
+        let on = rows.iter().enumerate().filter(|(_, r)| r.kind == RowKind::Switch { on: true });
+        head.into_iter().chain(on.map(|(i, _)| CcHit::Row(i))).collect()
     }
 
     fn page_radio(&self, page: QuickPage, style: &ControlStyle) -> Option<RadioStatus> {
@@ -501,21 +513,26 @@ impl CcInner {
         self.page.dragging.take().is_some()
     }
 
-    fn paint_switch(&self, rt: &ID2D1RenderTarget, b: &Brushes, r: D2D_RECT_F, on: bool, px: f32) {
+    /// Công tắc của `hit`; núm trượt và màu đổi dần khi gạt, núm dẹt ra khi đang nhấn.
+    fn paint_switch(&self, rt: &ID2D1RenderTarget, b: &Brushes, r: D2D_RECT_F, hit: CcHit, px: f32) {
+        let on = self.lit.of(hit);
+        let press = self.glow.touch(hit).pressed();
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let pill = rrect(r.left, r.top, w, h, h * 0.5);
-        let x = if on { r.right - h * 0.5 } else { r.left + h * 0.5 };
-        let knob = D2D1_ELLIPSE { point: Vector2 { x, y: r.top + h * 0.5 }, radiusX: 5.5, radiusY: 5.5 };
+        let reach = 5.5 + self.glow.of(hit) * 0.8 + press * 1.6;
+        let x = r.left + h * 0.5 + (w - h) * on + press * 1.2 * (1.0 - 2.0 * on);
+        let y = r.top + h * 0.5;
+        let knob = rrect(x - reach, y - 5.5, reach * 2.0, 11.0, 5.5);
         // SAFETY: Brush và hình hợp lệ trong phiên `BeginDraw`.
         unsafe {
-            if on {
-                rt.FillRoundedRectangle(&pill, &b.accent);
-                rt.FillEllipse(&knob, &b.dark);
-            } else {
+            if on < 1.0 {
                 rt.FillRoundedRectangle(&pill, &b.footer);
                 rt.DrawRoundedRectangle(&pill, &b.muted, px, None);
-                rt.FillEllipse(&knob, &b.muted);
             }
+            b.accent.SetOpacity(on);
+            rt.FillRoundedRectangle(&pill, &b.accent);
+            b.accent.SetOpacity(1.0);
+            rt.FillRoundedRectangle(&knob, if on > 0.5 { &b.dark } else { &b.muted });
         }
     }
 
@@ -523,10 +540,11 @@ impl CcInner {
         let (t, rad) = (&self.text, style.radius * 0.5);
         let back = back_rect();
         self.paint_glow(rt, b, CcHit::Back, &rrect(back.left, back.top, 30.0, 30.0, rad));
-        t.draw(rt, glyph::BACK, &t.icon_fmt, (back.left, back.top, 30.0, 30.0), &b.text);
+        let at = (back.left, back.top, 30.0, 30.0);
+        self.touched(rt, CcHit::Back, at, || t.draw(rt, glyph::BACK, &t.icon_fmt, at, &b.text));
         t.draw(rt, page.title(), &t.heading_fmt, (back.right + 8.0, 0.0, 180.0, HEAD_H), &b.text);
-        if let Some(state @ (RadioStatus::On | RadioStatus::Off)) = self.page_radio(page, style) {
-            self.paint_switch(rt, b, head_switch(), state == RadioStatus::On, px);
+        if let Some(RadioStatus::On | RadioStatus::Off) = self.page_radio(page, style) {
+            self.paint_switch(rt, b, head_switch(), CcHit::PageRadio, px);
         }
         self.divider(rt, HEAD_H, b, px);
 
@@ -541,7 +559,10 @@ impl CcInner {
             for (i, (row, (top, h))) in self.page.rows.borrow().iter().zip(self.page.spans()).enumerate() {
                 let y = offset + top;
                 if y + h >= HEAD_H && y <= HEAD_H + list {
-                    self.paint_row(rt, (i, row), (y, h), b, (rad, px));
+                    let scale = self.glow.touch(CcHit::Row(i)).scale(ROW_W);
+                    placed(rt, (EDGE + ROW_W * 0.5, y + h * 0.5), (scale, 0.0, 0.0), || {
+                        self.paint_row(rt, (i, row), (y, h), b, (rad, px));
+                    });
                 }
             }
             // SAFETY: Đóng vùng cắt vừa mở.
@@ -561,7 +582,8 @@ impl CcInner {
         unsafe { rt.FillRectangle(&foot, &b.footer) };
         self.divider(rt, fy, b, px);
         self.paint_glow(rt, b, CcHit::MoreSettings, &rrect(EDGE, fy + 5.0, ROW_W, FOOTER_H - 10.0, rad));
-        t.draw(rt, page.more().0, &t.tip_fmt, (PAD, fy, INNER_W, FOOTER_H), &b.text);
+        let at = (PAD, fy, INNER_W, FOOTER_H);
+        self.touched(rt, CcHit::MoreSettings, at, || t.draw(rt, page.more().0, &t.tip_fmt, at, &b.text));
     }
 
     fn paint_row(
@@ -622,9 +644,9 @@ impl CcInner {
             t.draw(rt, detail, &t.tip_fmt, (TEXT_X, y + 23.0, width, 17.0), tone);
         }
         match row.kind {
-            RowKind::Switch { on } => {
+            RowKind::Switch { .. } => {
                 let r = rect(CC_W - PAD - SWITCH_W, y + (ROW_H - SWITCH_H) * 0.5, SWITCH_W, SWITCH_H);
-                self.paint_switch(rt, b, r, on, px);
+                self.paint_switch(rt, b, r, CcHit::Row(i), px);
             }
             RowKind::Choice { on: true } => {
                 t.draw(rt, glyph::CHECK, &t.icon_fmt, (CC_W - PAD - 22.0, y, 22.0, ROW_H), &b.accent);
@@ -645,7 +667,7 @@ impl CcInner {
             rt.FillRoundedRectangle(&rrect(left, cy - 1.5, width, 3.0, 1.5), &b.track);
             rt.FillRoundedRectangle(&rrect(left, cy - 1.5, (width * ratio).max(3.0), 3.0, 1.5), fill);
             rt.FillEllipse(&dot(6.5), &b.knob);
-            rt.FillEllipse(&dot(3.5 + self.glow.of(CcHit::Level(i))), fill);
+            rt.FillEllipse(&dot(knob_dot(3.5, self.glow.touch(CcHit::Level(i)), self.glow.of(CcHit::Level(i)))), fill);
         }
         let label = if muted { "Tắt".to_string() } else { percent.to_string() };
         let area = (CC_W - PAD - 30.0, cy - 9.0, 30.0, 18.0);
@@ -691,7 +713,8 @@ impl CcInner {
             let eye = eye_rect(y);
             self.paint_glow(rt, b, CcHit::Eye, &rrect(eye.left, eye.top, 28.0, 28.0, rad));
             let icon = if v.reveal.get() { glyph::HIDE } else { glyph::VIEW };
-            t.draw(rt, icon, &t.icon_fmt, (eye.left, eye.top, 28.0, 28.0), &b.text);
+            let at = (eye.left, eye.top, 28.0, 28.0);
+            self.touched(rt, CcHit::Eye, at, || t.draw(rt, icon, &t.icon_fmt, at, &b.text));
         }
 
         let r = button_rect(need, y);
@@ -708,17 +731,19 @@ impl CcInner {
             (true, true) => &b.dark,
             (true, false) => &b.text,
         };
-        // SAFETY: Nền nút; nút chính tô màu nhấn khi bấm được.
-        unsafe {
-            rt.FillRoundedRectangle(&shape, if ready && main { &b.accent } else { &b.card });
-            if !(ready && main) {
-                rt.DrawRoundedRectangle(&shape, &b.border, px, None);
+        self.touched(rt, CcHit::RowButton(i), (r.left, r.top, w, h), || {
+            // SAFETY: Nền nút; nút chính tô màu nhấn khi bấm được.
+            unsafe {
+                rt.FillRoundedRectangle(&shape, if ready && main { &b.accent } else { &b.card });
+                if !(ready && main) {
+                    rt.DrawRoundedRectangle(&shape, &b.border, px, None);
+                }
             }
-        }
-        if ready {
-            self.paint_glow(rt, b, CcHit::RowButton(i), &shape);
-        }
-        t.draw(rt, label, &t.tile_fmt, (r.left, r.top, w, h), fg);
+            if ready {
+                self.paint_glow(rt, b, CcHit::RowButton(i), &shape);
+            }
+            t.draw(rt, label, &t.tile_fmt, (r.left, r.top, w, h), fg);
+        });
     }
 }
 

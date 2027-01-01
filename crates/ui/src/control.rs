@@ -45,7 +45,7 @@ use windows::core::{Interface, PCWSTR, w};
 
 use crate::glass::{self, GlassBrush};
 use crate::{glyph, icons};
-use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
+use crate::motion::{self, Glow, Intro, Lap, TIMER_FADE_OUT, Touch, WM_APP_FRAME, placed};
 use crate::painter::{WarpPainter, draw_pic};
 use crate::popup::Tooltip;
 use crate::text::TextEngine;
@@ -215,6 +215,13 @@ struct CcInner {
     dragging: Cell<Option<Slider>>,
     hovered: Cell<CcHit>,
     glow: Glow<CcHit>,
+    /// Ô và công tắc đang bật: màu và núm chuyển dần khi đổi trạng thái.
+    lit: Glow<CcHit>,
+    /// Vị trí đang thấy của hai núm trượt (độ sáng, âm lượng), 0–1.
+    knobs: Cell<[f32; 2]>,
+    /// Vừa mở bảng hoặc đổi trang: các công tắc hiện đúng trạng thái ngay.
+    fresh: Cell<bool>,
+    intro: Intro,
     lap: Lap,
     tracking: Cell<bool>,
     last_dismissed: Cell<Option<Instant>>,
@@ -296,6 +303,10 @@ impl ControlWindow {
             dragging: Cell::new(None),
             hovered: Cell::new(CcHit::None),
             glow: Glow::default(),
+            lit: Glow::default(),
+            knobs: Cell::default(),
+            fresh: Cell::new(true),
+            intro: Intro::default(),
             lap: Lap::default(),
             tracking: Cell::new(false),
             last_dismissed: Cell::new(None),
@@ -393,6 +404,8 @@ impl ControlWindow {
         self.inner.lap.finish(self.hwnd, false);
         self.inner.dragging.set(None);
         self.inner.forget_page();
+        self.inner.fresh.set(true);
+        self.inner.intro.begin(above);
         self.inner.sync_glass(phys_w, phys_h, &style, true);
         self.inner.paint();
 
@@ -481,7 +494,7 @@ impl CcInner {
                 .as_ref()
                 .is_none_or(|g| (g.sigma - style.blur_sigma).abs() > 0.25);
             if need_new
-                && let Ok(gb) = GlassBrush::create(&self.compositor, style.blur_sigma)
+                && let Ok(gb) = GlassBrush::for_panel(&self.compositor, style.blur_sigma)
             {
                 let _ = self.glass_visual.SetBrush(&gb.brush);
                 if let Some(old) = self.glass_brush.borrow_mut().replace(gb) {
@@ -752,7 +765,7 @@ impl CcInner {
             _ => None,
         };
         let hot: Vec<CcHit> = hot.into_iter().chain(card).collect();
-        let moving = self.glow.step(&hot, dt) | self.step_page(dt) | self.step_notices(dt);
+        let moving = self.glow.step(&hot, dt) | self.step_page(dt) | self.step_notices(dt) | self.step_switches(&style, dt) | self.intro.moving();
         let _ = self.painter.repaint(&surface, scale, |rt| {
             let Some(b) = Brushes::new(rt, &style.palette) else {
                 return;
@@ -780,6 +793,58 @@ impl CcInner {
         self.lap.finish(self.hwnd, moving);
     }
 
+    /// Tiến màu của ô, công tắc và vị trí của núm trượt; `true` nếu còn đang đổi.
+    fn step_switches(&self, style: &ControlStyle, dt: f32) -> bool {
+        let on: Vec<CcHit> = match (self.panel.get(), self.page.current()) {
+            (Panel::Quick, Some(page)) => self.page_switches(page, style),
+            (Panel::Quick, None) => (0..TILES.len()).filter(|&i| tile_on(i, style)).map(CcHit::Tile).collect(),
+            _ => Vec::new(),
+        };
+        let goal = [f32::from(style.quick.brightness.unwrap_or(0)), f32::from(style.status.audio.level)].map(|v| v / 100.0);
+        if self.fresh.replace(false) {
+            self.lit.snap(&on);
+            self.knobs.set(goal);
+            return false;
+        }
+        let k = motion::progress(dt, motion::TAU_HOVER);
+        let mut at = self.knobs.get();
+        let mut moving = false;
+        for (x, goal) in at.iter_mut().zip(goal) {
+            let left = goal - *x;
+            let near = left.abs() < 0.002;
+            *x += if near { left } else { left * k };
+            moving |= !near;
+        }
+        self.knobs.set(at);
+        self.lit.step(&on, dt) | moving
+    }
+
+    /// Nút dưới con trỏ lún xuống cho tới khi nhả chuột.
+    fn press(&self, hit: CcHit) {
+        let key = match hit {
+            CcHit::None => return,
+            CcHit::TilePage(i) => CcHit::Tile(i),
+            other => other,
+        };
+        self.glow.press(key);
+        motion::request_frame(self.hwnd);
+    }
+
+    fn release(&self) {
+        if self.glow.release() {
+            motion::request_frame(self.hwnd);
+        }
+    }
+
+    /// Vẽ nội dung của nút `hit` nằm trong ô `(x, y, w, h)`, co lại theo mức nhấn.
+    fn touched(&self, rt: &ID2D1RenderTarget, hit: CcHit, (x, y, w, h): (f32, f32, f32, f32), draw: impl FnOnce()) {
+        let touch = self.glow.touch(hit);
+        let turn = if matches!(hit, CcHit::Settings | CcHit::NoticeSettings) { touch.spin() } else { 0.0 };
+        // Biểu tượng nhỏ hơn ô chứa nó, nên nút nhỏ lún theo cỡ biểu tượng.
+        let size = if w > 40.0 { w } else { 18.0 };
+        placed(rt, (x + w * 0.5, y + h * 0.5), (touch.scale(size), turn, 0.0), draw);
+    }
+
     /// Nền sáng của nút `hit`, đậm nhạt theo tiến độ hiệu ứng.
     fn paint_glow(&self, rt: &ID2D1RenderTarget, b: &Brushes, hit: CcHit, shape: &D2D1_ROUNDED_RECT) {
         let level = self.glow.of(hit);
@@ -797,67 +862,78 @@ impl CcInner {
         let t = &self.text;
         for (i, item) in TILES.iter().enumerate() {
             let r = tile_rect(i);
-            let on = match item.kind {
-                TileKind::Radio(kind, _) => radio_status(style.quick, kind) == RadioStatus::On,
-                TileKind::Airplane => style.quick.airplane == RadioStatus::On,
-                TileKind::Page(_) | TileKind::Captions => false,
-            };
+            let lit = self.lit.of(CcHit::Tile(i));
+            let on = lit > 0.5;
             let shape = rrect(r.left, r.top, TILE_W, TILE_H, rad);
             let fg = if on { &b.dark } else { &b.text };
-            // SAFETY: Mọi brush và rect hợp lệ trong phiên `BeginDraw`.
-            unsafe {
-                rt.FillRoundedRectangle(&shape, if on { &b.accent } else { &b.card });
-                self.paint_glow(rt, b, CcHit::Tile(i), &shape);
-                if !on {
-                    let edge = rrect(r.left + px * 0.5, r.top + px * 0.5, TILE_W - px, TILE_H - px, rad);
-                    rt.DrawRoundedRectangle(&edge, &b.border, px, None);
-                }
-            }
-            let mid = TILE_W * 0.5;
-            if matches!(item.kind, TileKind::Radio(..)) {
-                let split = D2D_RECT_F { left: r.left + mid, top: r.top, right: r.left + mid + px, bottom: r.bottom };
-                // SAFETY: Vạch chia hai nửa ô.
-                unsafe { rt.FillRectangle(&split, if on { &b.dark_line } else { &b.border }) };
-                t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, mid, TILE_H), fg);
-                t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (r.left + mid, r.top, mid, TILE_H), fg);
-            } else if matches!(item.kind, TileKind::Airplane | TileKind::Captions) {
-                t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, TILE_W, TILE_H), fg);
-            } else {
-                t.draw(rt, item.icon, &t.icon_fmt, (r.left + mid - 26.0, r.top, 32.0, TILE_H), fg);
-                t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (r.left + mid + 6.0, r.top, 16.0, TILE_H), fg);
-            }
-            let label = (r.left - 4.0, r.bottom + 5.0, TILE_W + 8.0, 18.0);
-            t.draw(rt, item.label, &t.tile_fmt, label, &b.text);
+            let shift = self.intro.shift((i / COLS) as f32 * 1.5);
+            placed(rt, (0.0, 0.0), (1.0, 0.0, shift), || {
+                self.touched(rt, CcHit::Tile(i), (r.left, r.top, TILE_W, TILE_H), || {
+                    // SAFETY: Mọi brush và rect hợp lệ trong phiên `BeginDraw`.
+                    unsafe {
+                        rt.FillRoundedRectangle(&shape, &b.card);
+                        b.accent.SetOpacity(lit);
+                        rt.FillRoundedRectangle(&shape, &b.accent);
+                        b.accent.SetOpacity(1.0);
+                        self.paint_glow(rt, b, CcHit::Tile(i), &shape);
+                        if !on {
+                            let edge = rrect(r.left + px * 0.5, r.top + px * 0.5, TILE_W - px, TILE_H - px, rad);
+                            rt.DrawRoundedRectangle(&edge, &b.border, px, None);
+                        }
+                    }
+                    let mid = TILE_W * 0.5;
+                    if matches!(item.kind, TileKind::Radio(..)) {
+                        let split = D2D_RECT_F { left: r.left + mid, top: r.top, right: r.left + mid + px, bottom: r.bottom };
+                        // SAFETY: Vạch chia hai nửa ô.
+                        unsafe { rt.FillRectangle(&split, if on { &b.dark_line } else { &b.border }) };
+                        t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, mid, TILE_H), fg);
+                        t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (r.left + mid, r.top, mid, TILE_H), fg);
+                    } else if matches!(item.kind, TileKind::Airplane | TileKind::Captions) {
+                        t.draw(rt, item.icon, &t.icon_fmt, (r.left, r.top, TILE_W, TILE_H), fg);
+                    } else {
+                        t.draw(rt, item.icon, &t.icon_fmt, (r.left + mid - 26.0, r.top, 32.0, TILE_H), fg);
+                        t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (r.left + mid + 6.0, r.top, 16.0, TILE_H), fg);
+                    }
+                });
+                let label = (r.left - 4.0, r.bottom + 5.0, TILE_W + 8.0, 18.0);
+                t.draw(rt, item.label, &t.tile_fmt, label, &b.text);
+            });
         }
 
         self.divider(rt, SLIDERS_Y - 8.0, b, px);
         let audio = style.status.audio;
         for (slider, y) in slider_rows(style) {
-            let (icon, ratio) = match slider {
-                Slider::Brightness => (glyph::BRIGHTNESS, f32::from(style.quick.brightness.unwrap_or(0)) / 100.0),
-                Slider::Volume => (glyph::volume(audio), f32::from(audio.level) / 100.0),
-            };
-            let dimmed = slider == Slider::Volume && audio.muted;
-            let (left, width) = slider_track();
-            let cy = y + SLIDER_H * 0.5;
-            if slider == Slider::Volume {
-                for (hit, x) in [(CcHit::Mute, PAD - 6.0), (CcHit::SoundPage, CC_W - PAD - 22.0)] {
-                    self.paint_glow(rt, b, hit, &rrect(x, cy - 14.0, 28.0, 28.0, rad));
+            placed(rt, (0.0, 0.0), (1.0, 0.0, self.intro.shift(3.0)), || {
+                let [bright, loud] = self.knobs.get();
+                let (icon, ratio) = match slider {
+                    Slider::Brightness => (glyph::BRIGHTNESS, bright),
+                    Slider::Volume => (glyph::volume(audio), loud),
+                };
+                let dimmed = slider == Slider::Volume && audio.muted;
+                let (left, width) = slider_track();
+                let cy = y + SLIDER_H * 0.5;
+                if slider == Slider::Volume {
+                    for (hit, x) in [(CcHit::Mute, PAD - 6.0), (CcHit::SoundPage, CC_W - PAD - 22.0)] {
+                        self.paint_glow(rt, b, hit, &rrect(x, cy - 14.0, 28.0, 28.0, rad));
+                    }
+                    let more = (CC_W - PAD - 22.0, y, 28.0, SLIDER_H);
+                    self.touched(rt, CcHit::SoundPage, more, || t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, more, &b.text));
                 }
-                t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, (CC_W - PAD - 22.0, y, 28.0, SLIDER_H), &b.text);
-            }
-            t.draw(rt, icon, &t.icon_fmt, (PAD - 6.0, y, 28.0, SLIDER_H), &b.text);
-            let hot = self.glow.of(CcHit::Slider(slider));
-            let knob = Vector2 { x: left + width * ratio, y: cy };
-            let dot = |r: f32| D2D1_ELLIPSE { point: knob, radiusX: r, radiusY: r };
-            let fill = if dimmed { &b.muted } else { &b.accent };
-            // SAFETY: Rãnh, phần đã kéo và núm tròn hai lớp kiểu Windows 11.
-            unsafe {
-                rt.FillRoundedRectangle(&rrect(left, cy - 2.0, width, 4.0, 2.0), &b.track);
-                rt.FillRoundedRectangle(&rrect(left, cy - 2.0, (width * ratio).max(4.0), 4.0, 2.0), fill);
-                rt.FillEllipse(&dot(8.0), &b.knob);
-                rt.FillEllipse(&dot(4.5 + hot), fill);
-            }
+                let at = (PAD - 6.0, y, 28.0, SLIDER_H);
+                let touch = if slider == Slider::Volume { CcHit::Mute } else { CcHit::None };
+                self.touched(rt, touch, at, || t.draw(rt, icon, &t.icon_fmt, at, &b.text));
+                let hot = self.glow.of(CcHit::Slider(slider));
+                let knob = Vector2 { x: left + width * ratio, y: cy };
+                let dot = |r: f32| D2D1_ELLIPSE { point: knob, radiusX: r, radiusY: r };
+                let fill = if dimmed { &b.muted } else { &b.accent };
+                // SAFETY: Rãnh, phần đã kéo và núm tròn hai lớp kiểu Windows 11.
+                unsafe {
+                    rt.FillRoundedRectangle(&rrect(left, cy - 2.0, width, 4.0, 2.0), &b.track);
+                    rt.FillRoundedRectangle(&rrect(left, cy - 2.0, (width * ratio).max(4.0), 4.0, 2.0), fill);
+                    rt.FillEllipse(&dot(8.0), &b.knob);
+                    rt.FillEllipse(&dot(knob_dot(4.5, self.glow.touch(CcHit::Slider(slider)), hot)), fill);
+                }
+            });
         }
 
         let fy = footer_y(style);
@@ -874,7 +950,8 @@ impl CcInner {
         let buttons = [(CcHit::BarMenu, glyph::MENU), (CcHit::Settings, glyph::SETTINGS)];
         for (r, (hit, icon)) in footer_buttons(style).into_iter().zip(buttons) {
             self.paint_glow(rt, b, hit, &rrect(r.left, r.top, FOOTER_BTN, FOOTER_BTN, rad));
-            t.draw(rt, icon, &t.icon_fmt, (r.left, r.top, FOOTER_BTN, FOOTER_BTN), &b.text);
+            let at = (r.left, r.top, FOOTER_BTN, FOOTER_BTN);
+            self.touched(rt, hit, at, || t.draw(rt, icon, &t.icon_fmt, at, &b.text));
         }
     }
 
@@ -890,7 +967,12 @@ impl CcInner {
             self.paint_glow(rt, b, CcHit::Tray(i), &rrect(r.left, r.top, TRAY_CELL, TRAY_CELL, style.radius * 0.5));
             if let Some(pic) = &item.icon {
                 let inset = (TRAY_CELL - TRAY_ICON) * 0.5;
-                draw_pic(rt, pic, r.left + inset, r.top + inset, TRAY_ICON, TRAY_ICON, 1.0);
+                let touch = self.glow.touch(CcHit::Tray(i));
+                let dy = touch.rise(1.0 / style.scale.max(0.1)) + self.intro.shift((i / TRAY_COLS) as f32);
+                let center = (r.left + TRAY_CELL * 0.5, r.top + TRAY_CELL * 0.5);
+                placed(rt, center, (touch.scale(TRAY_ICON), 0.0, dy), || {
+                    draw_pic(rt, pic, r.left + inset, r.top + inset, TRAY_ICON, TRAY_ICON, 1.0);
+                });
             }
         }
     }
@@ -920,7 +1002,7 @@ impl Brushes {
         let white = |a| solid(rt, Color::rgb(0xFFFFFF).alpha(a));
         let black = |a| solid(rt, Color::rgb(0x000000).alpha(a));
         Some(Self {
-            bg: solid(rt, pal.popup_bg)?,
+            bg: solid(rt, pal.panel)?,
             card: white(0.065)?,
             footer: black(0.18)?,
             hover: solid(rt, pal.hover)?,
@@ -936,6 +1018,19 @@ impl Brushes {
             dark_line: black(0.16)?,
             danger: solid(rt, Color::rgb(0xFF7B72))?,
         })
+    }
+}
+
+/// Bán kính chấm trong núm trượt: to ra khi trỏ vào, nhỏ lại khi đang giữ, như núm của Windows 11.
+fn knob_dot(rest: f32, touch: Touch, hot: f32) -> f32 {
+    rest + hot - 2.0 * touch.pressed()
+}
+
+fn tile_on(i: usize, style: &ControlStyle) -> bool {
+    match TILES[i].kind {
+        TileKind::Radio(kind, _) => radio_status(style.quick, kind) == RadioStatus::On,
+        TileKind::Airplane => style.quick.airplane == RadioStatus::On,
+        TileKind::Page(_) | TileKind::Captions => false,
     }
 }
 
@@ -1165,6 +1260,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
+            if st.dragging.get().is_none() && st.dragged_level().is_none() {
+                st.release();
+            }
             st.hide_tip();
             if st.hovered.replace(CcHit::None) != CcHit::None {
                 st.paint();
@@ -1189,6 +1287,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             let hit = st.hit(x, y);
+            st.press(hit);
             if matches!(hit, CcHit::Slider(_) | CcHit::Level(_)) {
                 // SAFETY: Bắt chuột khi người dùng kéo thanh trượt.
                 unsafe {
@@ -1206,6 +1305,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            st.release();
             if st.dragging.take().is_some() | st.end_level_drag() {
                 // SAFETY: Thả chuột sau khi kéo thanh trượt.
                 unsafe {

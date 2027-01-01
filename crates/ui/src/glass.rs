@@ -212,6 +212,16 @@ impl GlassBrush {
         })
     }
 
+    /// Kính mờ cho menu và các bảng. Chúng nằm trên cửa sổ ứng dụng, còn thanh luôn nằm trên hình nền; lấy nền
+    /// từ hình nền thì chúng mới cùng màu với thanh, không đổi theo cửa sổ nằm dưới.
+    pub fn for_panel(comp: &Compositor, blur_amount: f32) -> windows::core::Result<Self> {
+        let Ok(backdrop) = comp.TryCreateBlurredWallpaperBackdropBrush() else {
+            return Self::create(comp, blur_amount);
+        };
+        let brush: CompositionBrush = backdrop.cast()?;
+        Ok(Self { backdrop, brush, sigma: blur_amount })
+    }
+
     pub fn close(self) {
         let _ = self.brush.Close();
         let _ = self.backdrop.Close();

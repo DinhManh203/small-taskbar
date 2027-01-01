@@ -219,7 +219,7 @@ impl Config {
              shell_buttons = {}\n\
              \n\
              [theme]\n\
-             # translucent | solid | wallpaper\n\
+             # translucent | clear | solid | wallpaper\n\
              mode = \"{}\"\n\
              glass_blur = {}\n\
              glass_opacity = {}\n\

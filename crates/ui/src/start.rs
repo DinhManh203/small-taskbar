@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow, GetWindowLongPtrW,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, RegisterClassExW, 
     SW_SHOWNOACTIVATE, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP,
+    ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -40,7 +40,7 @@ use windows::core::{Interface, PCWSTR, w};
 use crate::glass::{self, GlassBrush};
 use crate::{glyph, icons};
 use crate::painter::{WarpPainter, draw_pic};
-use crate::motion::{self, Glow, Lap, TIMER_FADE_OUT, WM_APP_FRAME};
+use crate::motion::{self, Bounce, Glow, Intro, Lap, TIMER_FADE_OUT, WM_APP_FRAME, placed};
 use crate::text::TextEngine;
 
 const START_CLASS: PCWSTR = w!("TaskbarUiStartMenu");
@@ -141,6 +141,9 @@ struct StartInner {
     last_dismissed: Cell<Option<Instant>>,
     hovered: Cell<StartHit>,
     glow: Glow<StartHit>,
+    intro: Intro,
+    /// Bảng nhỏ ở chân đang bật lên.
+    foot: Cell<Bounce>,
     lap: Lap,
     /// Vị trí cuộn đang thấy, trượt dần tới `data.scroll`.
     scroll: Cell<f32>,
@@ -225,6 +228,8 @@ impl StartWindow {
             last_dismissed: Cell::new(None),
             hovered: Cell::new(StartHit::None),
             glow: Glow::default(),
+            intro: Intro::default(),
+            foot: Cell::default(),
             lap: Lap::default(),
             scroll: Cell::new(0.0),
             tracking: Cell::new(false),
@@ -320,6 +325,7 @@ impl StartWindow {
         self.inner.hovered.set(StartHit::None);
         self.inner.sync_surface_and_glass(phys_w, phys_h, &style);
         self.inner.snap();
+        self.inner.intro.begin(above);
         self.inner.paint_sized(lw, lh);
 
         // SAFETY: Đặt vị trí và mở menu Start.
@@ -388,7 +394,7 @@ impl StartInner {
                 .as_ref()
                 .is_none_or(|g| (g.sigma - style.blur_sigma).abs() > 0.25);
             if need_new
-                && let Ok(gb) = GlassBrush::create(&self.compositor, style.blur_sigma)
+                && let Ok(gb) = GlassBrush::for_panel(&self.compositor, style.blur_sigma)
             {
                 let _ = self.glass_visual.SetBrush(&gb.brush);
                 if let Some(old) = self.glass_brush.borrow_mut().replace(gb) {
@@ -605,6 +611,20 @@ impl StartInner {
         }
     }
 
+    /// Nút dưới con trỏ lún xuống cho tới khi nhả chuột.
+    fn press(&self, hit: StartHit) {
+        if hit != StartHit::None {
+            self.glow.press(hit);
+            motion::request_frame(self.hwnd);
+        }
+    }
+
+    fn release(&self) {
+        if self.glow.release() {
+            motion::request_frame(self.hwnd);
+        }
+    }
+
     fn hover(&self, hit: StartHit) {
         if self.hovered.replace(hit) == hit {
             return;
@@ -658,7 +678,10 @@ impl StartInner {
         let near = left.abs() < 0.3;
         let step = if near { left } else { left * motion::progress(dt, motion::TAU_SCROLL) };
         self.scroll.set(self.scroll.get() + step);
-        glowing || !near
+        let mut foot = if data.panel.is_some() { self.foot.get() } else { Bounce::default() };
+        let rising = data.panel.is_some() && foot.step(1.0, dt);
+        self.foot.set(foot);
+        glowing || rising || self.intro.moving() || !near
     }
 
     fn paint_sized(&self, w: f32, h: f32) {
@@ -690,7 +713,7 @@ impl StartInner {
             } else if data.sections.is_empty() {
                 self.paint_results(rt, &b, &data, style.radius * 0.5);
             } else {
-                self.paint_grid(rt, &b, &data, style.radius * 0.5);
+                self.paint_grid(rt, &b, &data, style.radius * 0.5, px);
             }
             // SAFETY: Đóng vùng cắt vừa mở.
             unsafe { rt.PopAxisAlignedClip() };
@@ -764,14 +787,17 @@ impl StartInner {
         }
     }
 
-    fn paint_grid(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32) {
+    fn paint_grid(&self, rt: &ID2D1RenderTarget, b: &Brushes, data: &StartState, rad: f32, px: f32) {
         let t = &self.text;
         for (section, top) in section_tops(data) {
             let y0 = LIST_TOP + top - self.scroll.get();
             if y0 > LIST_TOP + LIST_H {
                 break;
             }
-            t.draw(rt, section.title, &t.heading_fmt, (PAD + 6.0, y0, LIST_W, HEAD_H), &b.text);
+            let shift = self.intro.shift((y0 - LIST_TOP).max(0.0) / TILE_H);
+            placed(rt, (0.0, 0.0), (1.0, 0.0, shift), || {
+                t.draw(rt, section.title, &t.heading_fmt, (PAD + 6.0, y0, LIST_W, HEAD_H), &b.text);
+            });
             for i in 0..section.len {
                 let x = PAD + (i % COLS) as f32 * (TILE_W + TILE_GAP);
                 let y = y0 + HEAD_H + (i / COLS) as f32 * (TILE_H + TILE_GAP);
@@ -779,10 +805,17 @@ impl StartInner {
                     continue;
                 }
                 let hit = section.start + i;
-                self.paint_glow(rt, b, StartHit::App(hit), &rrect(x, y, TILE_W, TILE_H, rad));
                 let app = &data.apps[data.hits[hit]];
-                self.paint_icon(rt, b, app, x + (TILE_W - APP_ICON) * 0.5, y + 10.0);
-                t.draw(rt, &app.name, &t.tile_fmt, (x + 4.0, y + 39.0, TILE_W - 8.0, 20.0), &b.text);
+                let touch = self.glow.touch(StartHit::App(hit));
+                // Hàng dưới vào chỗ sau hàng trên một nhịp.
+                let shift = self.intro.shift((y - LIST_TOP).max(0.0) / TILE_H);
+                placed(rt, (0.0, 0.0), (1.0, 0.0, shift), || {
+                    self.paint_glow(rt, b, StartHit::App(hit), &rrect(x, y, TILE_W, TILE_H, rad));
+                    let (ix, iy) = (x + (TILE_W - APP_ICON) * 0.5, y + 10.0);
+                    let center = (ix + APP_ICON * 0.5, iy + APP_ICON * 0.5);
+                    placed(rt, center, (touch.scale(APP_ICON), 0.0, touch.rise(px)), || self.paint_icon(rt, b, app, ix, iy));
+                    t.draw(rt, &app.name, &t.tile_fmt, (x + 4.0, y + 39.0, TILE_W - 8.0, 20.0), &b.text);
+                });
             }
         }
     }
@@ -813,7 +846,10 @@ impl StartInner {
             let Some(app) = data.item(data.hits[i]) else {
                 continue;
             };
-            self.paint_icon(rt, b, app, PAD + 12.0, y + (height - APP_ICON) * 0.5);
+            let (ix, iy) = (PAD + 12.0, y + (height - APP_ICON) * 0.5);
+            let center = (ix + APP_ICON * 0.5, iy + APP_ICON * 0.5);
+            let scale = self.glow.touch(StartHit::App(i)).scale(APP_ICON);
+            placed(rt, center, (scale, 0.0, 0.0), || self.paint_icon(rt, b, app, ix, iy));
             let (x, w) = (PAD + 46.0, RESULT_W - 46.0 - MORE_W);
             if i == 0 {
                 t.draw(rt, &app.name, &t.heading_fmt, (x, y + 6.0, w, 20.0), &b.text);
@@ -823,7 +859,10 @@ impl StartInner {
             }
             let more = (PAD + RESULT_W - MORE_W, y, MORE_W, height);
             self.paint_glow(rt, b, StartHit::More(i), &rrect(more.0 + 3.0, y + (height - 24.0) * 0.5, 24.0, 24.0, rad));
-            t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, more, &b.muted);
+            let scale = self.glow.touch(StartHit::More(i)).scale(16.0);
+            placed(rt, (more.0 + more.2 * 0.5, y + height * 0.5), (scale, 0.0, 0.0), || {
+                t.draw(rt, glyph::CHEVRON, &t.icon_small_fmt, more, &b.muted);
+            });
         }
     }
 
@@ -876,8 +915,11 @@ impl StartInner {
             } else {
                 self.paint_glow(rt, b, StartHit::Action(i), &row);
             }
-            t.draw(rt, icon, &t.icon_fmt, (PANE_X + 8.0, y, 30.0, ACTION_H), &b.text);
-            t.draw(rt, label, &t.tip_fmt, (PANE_X + 40.0, y, PANE_W - 48.0, ACTION_H), &b.text);
+            let scale = self.glow.touch(StartHit::Action(i)).scale(PANE_W);
+            placed(rt, (PANE_X + PANE_W * 0.5, y + ACTION_H * 0.5), (scale, 0.0, 0.0), || {
+                t.draw(rt, icon, &t.icon_fmt, (PANE_X + 8.0, y, 30.0, ACTION_H), &b.text);
+                t.draw(rt, label, &t.tip_fmt, (PANE_X + 40.0, y, PANE_W - 48.0, ACTION_H), &b.text);
+            });
         }
     }
 
@@ -897,41 +939,66 @@ impl StartInner {
         let account = self.account.borrow();
         let row = rrect(PAD, fy + 4.0, self.account_width(), FOOTER_H - 8.0, rad);
         self.paint_glow(rt, b, StartHit::Account, &row);
-        let (ax, ay) = (PAD + 6.0, fy + (FOOTER_H - AVATAR) * 0.5);
-        if let Some(pic) = &account.pic {
-            draw_pic(rt, pic, ax, ay, AVATAR, AVATAR, 1.0);
-        } else {
-            let radius = AVATAR * 0.5;
-            let point = Vector2 { x: ax + radius, y: ay + radius };
-            let initial: String = account.name.chars().take(1).flat_map(char::to_uppercase).collect();
-            // SAFETY: Tài khoản chưa đặt ảnh thì vẽ chữ cái đầu trong hình tròn.
-            unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: radius, radiusY: radius }, &b.accent) };
-            t.draw(rt, &initial, &t.clock_fmt, (ax, fy, AVATAR, FOOTER_H), &b.dark);
-        }
-        t.draw(rt, &account.name, &t.menu_fmt, (PAD + NAME_X, fy, NAME_MAX + 4.0, FOOTER_H), &b.text);
+        let wide = self.account_width();
+        let scale = self.glow.touch(StartHit::Account).scale(wide);
+        placed(rt, (PAD + wide * 0.5, fy + FOOTER_H * 0.5), (scale, 0.0, 0.0), || {
+            let (ax, ay) = (PAD + 6.0, fy + (FOOTER_H - AVATAR) * 0.5);
+            if let Some(pic) = &account.pic {
+                draw_pic(rt, pic, ax, ay, AVATAR, AVATAR, 1.0);
+            } else {
+                let radius = AVATAR * 0.5;
+                let point = Vector2 { x: ax + radius, y: ay + radius };
+                let initial: String = account.name.chars().take(1).flat_map(char::to_uppercase).collect();
+                // SAFETY: Tài khoản chưa đặt ảnh thì vẽ chữ cái đầu trong hình tròn.
+                unsafe { rt.FillEllipse(&D2D1_ELLIPSE { point, radiusX: radius, radiusY: radius }, &b.accent) };
+                t.draw(rt, &initial, &t.clock_fmt, (ax, fy, AVATAR, FOOTER_H), &b.dark);
+            }
+            t.draw(rt, &account.name, &t.menu_fmt, (PAD + NAME_X, fy, NAME_MAX + 4.0, FOOTER_H), &b.text);
+        });
         for (hit, x) in footer_buttons() {
             let y = fy + (FOOTER_H - FOOT_BTN) * 0.5;
             self.paint_glow(rt, b, hit, &rrect(x, y, FOOT_BTN, FOOT_BTN, rad));
             let icon = if hit == StartHit::Power { glyph::POWER } else { glyph::SETTINGS };
-            t.draw(rt, icon, &t.icon_fmt, (x, y, FOOT_BTN, FOOT_BTN), &b.text);
+            let touch = self.glow.touch(hit);
+            let turn = if hit == StartHit::Settings { touch.spin() } else { 0.0 };
+            placed(rt, (x + FOOT_BTN * 0.5, y + FOOT_BTN * 0.5), (touch.scale(20.0), turn, 0.0), || {
+                t.draw(rt, icon, &t.icon_fmt, (x, y, FOOT_BTN, FOOT_BTN), &b.text);
+            });
         }
 
         let Some(panel) = data.panel else {
             return;
         };
         let (x, y, w, h) = panel_rect(panel);
-        // SAFETY: Bảng nhỏ nổi trên lưới, nền đặc để không lẫn chữ bên dưới.
-        unsafe {
-            rt.FillRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.panel);
-            rt.DrawRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.border, px, None);
-        }
-        for (i, (icon, label, _)) in panel_items(panel).iter().enumerate() {
-            let ry = y + PANEL_PAD + i as f32 * PANEL_ROW_H;
-            let row = rrect(x + PANEL_PAD, ry, w - PANEL_PAD * 2.0, PANEL_ROW_H, rad);
-            self.paint_glow(rt, b, StartHit::PanelItem(i), &row);
-            t.draw(rt, icon, &t.icon_fmt, (x + 8.0, ry, 32.0, PANEL_ROW_H), &b.text);
-            t.draw(rt, label, &t.menu_fmt, (x + 46.0, ry, w - 54.0, PANEL_ROW_H), &b.text);
-        }
+        // Bật lên từ nút của nó ở chân bảng, rõ dần trong lúc nở.
+        let grown = self.foot.get().x;
+        let fade = [&b.panel, &b.border, &b.text];
+        let opacity = |v: f32| {
+            for brush in fade {
+                // SAFETY: Brush của chính lượt vẽ này.
+                unsafe { brush.SetOpacity(v.clamp(0.0, 1.0)) };
+            }
+        };
+        opacity(grown * 1.4);
+        let from = (x + if panel == FootPanel::Power { w - 20.0 } else { 20.0 }, y + h);
+        placed(rt, from, (0.86 + 0.14 * grown, 0.0, 0.0), || {
+            // SAFETY: Bảng nhỏ nổi trên lưới, nền đặc để không lẫn chữ bên dưới.
+            unsafe {
+                rt.FillRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.panel);
+                rt.DrawRoundedRectangle(&rrect(x, y, w, h, rad * 2.0), &b.border, px, None);
+            }
+            for (i, (icon, label, _)) in panel_items(panel).iter().enumerate() {
+                let ry = y + PANEL_PAD + i as f32 * PANEL_ROW_H;
+                let row = rrect(x + PANEL_PAD, ry, w - PANEL_PAD * 2.0, PANEL_ROW_H, rad);
+                self.paint_glow(rt, b, StartHit::PanelItem(i), &row);
+                let scale = self.glow.touch(StartHit::PanelItem(i)).scale(w);
+                placed(rt, (x + w * 0.5, ry + PANEL_ROW_H * 0.5), (scale, 0.0, 0.0), || {
+                    t.draw(rt, icon, &t.icon_fmt, (x + 8.0, ry, 32.0, PANEL_ROW_H), &b.text);
+                    t.draw(rt, label, &t.menu_fmt, (x + 46.0, ry, w - 54.0, PANEL_ROW_H), &b.text);
+                });
+            }
+        });
+        opacity(1.0);
     }
 }
 
@@ -1033,7 +1100,7 @@ struct Brushes {
 impl Brushes {
     fn new(rt: &ID2D1RenderTarget, pal: &Palette) -> Option<Self> {
         Some(Self {
-            bg: solid(rt, pal.popup_bg)?,
+            bg: solid(rt, pal.panel)?,
             panel: solid(rt, Color::rgb(0x2E2E2E))?,
             field: solid(rt, Color::rgb(0x000000).alpha(0.22))?,
             footer: solid(rt, Color::rgb(0x000000).alpha(0.18))?,
@@ -1131,7 +1198,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         // Đang mờ dần để đóng thì không nhận thao tác nữa.
-        WM_CHAR | WM_KEYDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
+        WM_CHAR | WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEMOVE if !st.visible.get() => LRESULT(0),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == WA_INACTIVE as usize => {
             st.hide(true);
             LRESULT(0)
@@ -1213,6 +1280,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSELEAVE => {
             st.tracking.set(false);
+            st.release();
             st.hover(StartHit::None);
             LRESULT(0)
         }
@@ -1227,7 +1295,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(1)
         }
+        WM_LBUTTONDOWN => {
+            let x = (lp.0 & 0xFFFF) as i16 as i32;
+            let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+            st.press(st.hit(x, y));
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
+            st.release();
             let x = (lp.0 & 0xFFFF) as i16 as i32;
             let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
             st.click(st.hit(x, y));

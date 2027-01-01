@@ -160,7 +160,13 @@ pub fn draw_pic(rt: &ID2D1RenderTarget, pic: &Pic, x: f32, y: f32, w: f32, h: f3
     let s = dpi / 96.0;
     let snap = |v: f32| (v * s).round() / s;
     let (x, y, w, h) = (snap(x), snap(y), snap(w), snap(h));
-    let exact = (w * s).round() as u32 == b.w && (h * s).round() as u32 == b.h;
+    let mut at = Matrix3x2::identity();
+    // SAFETY: Như trên.
+    unsafe { rt.GetTransform(&mut at) };
+    // Đang phóng hay trượt giữa hai điểm ảnh thì phải nội suy, nếu không hình bị răng cưa và giật.
+    let whole = |v: f32| (v * s - (v * s).round()).abs() < 0.02;
+    let still = at.m11 == 1.0 && at.m12 == 0.0 && whole(at.m31) && whole(at.m32);
+    let exact = still && (w * s).round() as u32 == b.w && (h * s).round() as u32 == b.h;
     let mode = if exact { D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR } else { D2D1_BITMAP_INTERPOLATION_MODE_LINEAR };
     // SAFETY: `b.px` chứa đúng dữ liệu PBGRA32 trong suốt lời gọi `CreateBitmap` và `DrawBitmap`.
     unsafe {

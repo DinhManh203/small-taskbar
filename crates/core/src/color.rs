@@ -32,6 +32,8 @@ pub enum ThemeMode {
     /// Kính mờ trong suốt (`HostBackdropBrush` + Gaussian Blur + lớp phủ tối).
     #[default]
     Translucent,
+    /// Gần như không có nền: thấy rõ hình nền, chữ có bóng đổ để vẫn đọc được.
+    Clear,
     /// Nền màu đặc tối, nhẹ tài nguyên nhất.
     Solid,
     /// Nền tối pha tông màu lấy từ hình nền màn hình chính.
@@ -42,6 +44,7 @@ impl ThemeMode {
     pub const fn key(self) -> &'static str {
         match self {
             Self::Translucent => "translucent",
+            Self::Clear => "clear",
             Self::Solid => "solid",
             Self::Wallpaper => "wallpaper",
         }
@@ -50,14 +53,31 @@ impl ThemeMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Translucent => "Trong mờ",
+            Self::Clear => "Trong suốt",
             Self::Solid => "Màu đơn",
             Self::Wallpaper => "Theo hình nền",
+        }
+    }
+
+    /// Chế độ cần kính mờ của Windows, ít nhất là cho menu và các bảng.
+    pub const fn uses_glass(self) -> bool {
+        matches!(self, Self::Translucent | Self::Clear)
+    }
+
+    /// Chế độ kế tiếp khi bấm mục "Nền" trong menu.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Translucent => Self::Clear,
+            Self::Clear => Self::Solid,
+            Self::Solid => Self::Wallpaper,
+            Self::Wallpaper => Self::Translucent,
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "translucent" | "transculation" | "glass" | "frosted" => Some(Self::Translucent),
+            "clear" | "transparent" => Some(Self::Clear),
             "solid" => Some(Self::Solid),
             "wallpaper" => Some(Self::Wallpaper),
             _ => None,
@@ -69,7 +89,8 @@ impl ThemeMode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     pub background: Color,
-    pub popup_bg: Color,
+    /// Nền của menu và mọi bảng: cùng màu với thanh để trông là một.
+    pub panel: Color,
     pub border: Color,
     pub divider: Color,
     pub hover: Color,
@@ -88,10 +109,14 @@ impl Default for Palette {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WallpaperTint {
-    pub top: Color,
     pub deep: Color,
     pub accent: Color,
 }
+
+/// Lớp phủ còn lại của chế độ trong suốt.
+const CLEAR_OPACITY: f32 = 0.12;
+/// Phần trong suốt của thanh được phủ thêm khi làm nền cho bảng.
+const PANEL_EXTRA: f32 = 0.40;
 
 impl Palette {
     pub fn for_mode(
@@ -104,34 +129,38 @@ impl Palette {
         let fallback_accent = Color::rgb(0x6CB6FF);
         let raw_accent = tint.map_or(fallback_accent, |t| t.accent);
 
-        let (base_bg, popup_base) = match mode {
-            ThemeMode::Translucent => {
-                let bg = Color::rgb(0x0E1116);
-                let pop = Color::rgb(0x242424);
-                if glass_active {
-                    (bg.alpha(opacity), pop.alpha((opacity + 0.30).min(0.95)))
-                } else {
-                    (bg.alpha(0.90), pop.alpha(0.95))
-                }
+        let background = match mode {
+            ThemeMode::Translucent | ThemeMode::Clear => {
+                // Không có kính mờ thì chữ của cửa sổ nằm dưới lọt qua nguyên nét, nên phải phủ gần kín.
+                Color::rgb(0x0E1116).alpha(match (glass_active, mode) {
+                    (false, _) => 0.95,
+                    (true, ThemeMode::Clear) => CLEAR_OPACITY,
+                    (true, _) => opacity,
+                })
             }
-            ThemeMode::Solid => (Color::rgb(0x14161A), Color::rgb(0x2C2C2C)),
+            ThemeMode::Solid => Color::rgb(0x14161A),
             ThemeMode::Wallpaper => match tint {
-                Some(t) => (clamp_bg(t.deep), clamp_bg(t.top)),
-                None => (Color::rgb(0x12151C), Color::rgb(0x191E28)),
+                Some(t) => clamp_bg(t.deep),
+                None => Color::rgb(0x12151C),
             },
         };
 
-        let accent = clamp_accent(raw_accent, base_bg.alpha(1.0));
+        // Thanh nằm ở mép màn hình, các bảng trải lên vùng hình nền thường sáng hơn: phủ dày thêm thì sắc độ mới
+        // bằng nhau và chữ dễ đọc.
+        let panel = background.alpha(background.a + (1.0 - background.a) * PANEL_EXTRA);
+
+        let accent = clamp_accent(raw_accent, background.alpha(1.0));
 
         Self {
-            background: base_bg,
-            popup_bg: popup_base,
+            background,
+            panel,
             border: WHITE.alpha(0.12),
             divider: WHITE.alpha(0.10),
             hover: WHITE.alpha(0.09),
             active_bg: WHITE.alpha(0.13),
             text: Color::rgb(0xF5F7FA),
-            muted: Color::rgb(0xAEB6C4),
+            // Không có nền tối đỡ phía sau thì chữ phụ cũng phải gần trắng mới đọc được.
+            muted: Color::rgb(if matches!(mode, ThemeMode::Clear) { 0xDCE1EA } else { 0xAEB6C4 }),
             accent,
             close_hover: Color::rgb(0xC93C37),
         }
@@ -252,7 +281,6 @@ pub fn tint_from_bgra(w: u32, h: u32, px: &[u8]) -> Option<WallpaperTint> {
     let hue = sy.atan2(sx).to_degrees().rem_euclid(360.0);
     let sat = ((s_sum / weight) * 1.45).clamp(0.48, 0.62);
     Some(WallpaperTint {
-        top: hsl_to_color(hue, 0.42, 0.13),
         deep: hsl_to_color(hue, 0.40, 0.08),
         accent: hsl_to_color(hue, sat, 0.68),
     })
@@ -319,5 +347,22 @@ mod tests {
         assert_eq!(ThemeMode::parse("translucent"), Some(ThemeMode::Translucent));
         assert_eq!(ThemeMode::parse("Transculation"), Some(ThemeMode::Translucent));
         assert_eq!(ThemeMode::parse("solid"), Some(ThemeMode::Solid));
+    }
+
+    #[test]
+    fn modes_round_trip_and_panels_share_the_bar_colour() {
+        let mut mode = ThemeMode::default();
+        for _ in 0..4 {
+            assert_eq!(ThemeMode::parse(mode.key()), Some(mode));
+            for glass in [true, false] {
+                let p = Palette::for_mode(mode, None, 0.56, glass);
+                assert_eq!(p.panel.alpha(1.0), p.background.alpha(1.0));
+                assert!(p.panel.a >= p.background.a && p.panel.a <= 1.0);
+            }
+            mode = mode.next();
+        }
+        assert_eq!(mode, ThemeMode::default());
+        let bar = |mode| Palette::for_mode(mode, None, 0.56, true).background.a;
+        assert!(bar(ThemeMode::Clear) < bar(ThemeMode::Translucent));
     }
 }
